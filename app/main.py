@@ -329,6 +329,6 @@ app.mount("/assets", StaticFiles(directory=STATIC / "assets"), name="assets")
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
 
-@app.get("/", include_in_schema=False)
+@app.api_route("/", methods=["GET", "HEAD"], include_in_schema=False)
 def index():
     return FileResponse(STATIC / "index.html", headers={"Cache-Control": "no-cache"})

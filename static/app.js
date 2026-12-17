@@ -1,6 +1,7 @@
 /* TARAKAN CHAKAM — клиент Telegram Mini App */
 (() => {
   "use strict";
+  window.__TC_LOADED = true;
   const tg = window.Telegram && window.Telegram.WebApp;
   const inTelegram = !!(tg && tg.initData);
   const $ = (id) => document.getElementById(id);

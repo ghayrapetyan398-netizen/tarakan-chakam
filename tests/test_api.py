@@ -246,3 +246,21 @@ def test_bot_handlers_build():
     kb = game_keyboard("https://x.example", 5)
     assert kb.inline_keyboard[0][0].web_app.url == "https://x.example/?ref=5"
     assert build_router("https://x.example") is not None
+
+
+def test_index_html_is_well_formed(client):
+    """Регрессия: в index.html было экранирование <\\/script> (как внутри JS-строки),
+    из-за чего тег <script> не закрывался, весь <body> становился текстом скрипта
+    и Mini App показывал пустой экран."""
+    import re
+    r = client.get("/")
+    assert r.status_code == 200
+    html = r.text
+    assert "<\\/" not in html
+    assert html.count("<script") == html.count("<" + "/script>")
+    srcs = re.findall(r'(?:src|href)="(/[^"]+)"', html)
+    assert "/static/app.js?v=2" in srcs and any(s.startswith("/static/style.css") for s in srcs)
+    for s in set(srcs):
+        assert client.get(s).status_code == 200, s
+    assert 'id="splash"' in html and 'id="app"' in html
+    assert client.head("/").status_code == 200
