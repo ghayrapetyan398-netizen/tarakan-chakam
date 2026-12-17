@@ -1,4 +1,4 @@
-"""TARAKAN CHAKAM — веб-сервис: API + фронтенд + (опционально) Telegram-бот через webhook."""
+"""TaraCoin — веб-сервис: API + фронтенд + (опционально) Telegram-бот через webhook."""
 from __future__ import annotations
 
 import hashlib
@@ -18,12 +18,12 @@ from pydantic import BaseModel, Field
 
 from . import game as G
 
-log = logging.getLogger("tarakan")
+log = logging.getLogger("taracoin")
 logging.basicConfig(level=logging.INFO)
 
 ROOT = Path(__file__).resolve().parent.parent
 STATIC = ROOT / "static"
-VERSION = "1.0.0"
+VERSION = "2.0.0"
 
 
 def env(name: str, default: str = "") -> str:
@@ -50,6 +50,26 @@ def admin_ids() -> set[int]:
         if part.lstrip("-").isdigit():
             out.add(int(part))
     return out
+
+
+def admin_usernames() -> set[str]:
+    """ADMIN_USERNAMES=GEV229,@other — через запятую, без учёта регистра, @ необязателен."""
+    out = set()
+    for part in env("ADMIN_USERNAMES").replace(";", ",").split(","):
+        part = part.strip().lstrip("@").strip().lower()
+        if part:
+            out.add(part)
+    return out
+
+
+def is_admin_user(user_id, username: str | None) -> bool:
+    try:
+        if int(user_id) in admin_ids():
+            return True
+    except (TypeError, ValueError):
+        pass
+    name = (username or "").strip().lstrip("@").lower()
+    return bool(name) and name in admin_usernames()
 
 
 def bot_username() -> str:
@@ -82,7 +102,7 @@ class Auth:
     def __init__(self, user: dict):
         self.user = user
         self.id = int(user["id"])
-        self.is_admin = self.id in admin_ids()
+        self.is_admin = is_admin_user(self.id, user.get("username"))
 
 
 def get_auth(
@@ -148,7 +168,8 @@ async def _start_bot_webhook() -> None:
         bot = Bot(token)
         dp = Dispatcher()
         dp.include_router(build_router(url, on_referral=lambda u, r: get_game().register_referral(u, r),
-                                       stats=lambda: get_game().admin_stats(), admin_ids=admin_ids()))
+                                       stats=lambda: get_game().admin_stats(), admin_ids=admin_ids(),
+                                       admin_usernames=admin_usernames()))
         secret = hashlib.sha256(("wh:" + token).encode()).hexdigest()[:48]
         await bot.set_webhook(f"{url}/tg/webhook", secret_token=secret, drop_pending_updates=False,
                               allowed_updates=["message", "callback_query"])
@@ -168,7 +189,7 @@ async def lifespan(app: FastAPI):
         await _tg["bot"].session.close()
 
 
-app = FastAPI(title="TARAKAN CHAKAM", version=VERSION, lifespan=lifespan)
+app = FastAPI(title="TaraCoin", version=VERSION, lifespan=lifespan)
 
 
 @app.exception_handler(G.GameError)
@@ -197,13 +218,28 @@ class SkinBody(BaseModel):
     skin_id: str
 
 
-class GrantBody(BaseModel):
-    player_id: int
-    amount: int = Field(ge=-10_000_000_000, le=10_000_000_000)
+class TargetBody(BaseModel):
+    player_id: int | None = None       # ID игрока
+    player: str | None = None          # ID или @username
+
+    def target(self):
+        if self.player is not None and str(self.player).strip():
+            return self.player
+        if self.player_id is not None:
+            return self.player_id
+        raise G.GameError("Укажи ID или @username игрока")
 
 
-class PlayerBody(BaseModel):
-    player_id: int
+class GrantBody(TargetBody):
+    amount: int = Field(ge=-10_000_000_000_000, le=10_000_000_000_000)
+
+
+class PlayerBody(TargetBody):
+    pass
+
+
+class LevelBody(TargetBody):
+    level: int = Field(ge=1, le=50)
 
 
 def parse_ref(*values: str | None) -> int | None:
@@ -220,13 +256,13 @@ def parse_ref(*values: str | None) -> int | None:
 
 @app.get("/api/health")
 def health():
-    return {"ok": True, "service": "tarakan-chakam", "version": VERSION, "time": time.time()}
+    return {"ok": True, "service": "taracoin", "version": VERSION, "time": time.time()}
 
 
 @app.get("/api/config")
 def config():
     return {"bot_username": bot_username(), "version": VERSION, "levels": [{"level": i + 1, "name": n, "from": t} for i, (t, n) in enumerate(G.LEVELS)],
-            "skins": G.SKINS, "daily_rewards": G.DAILY_REWARDS, "dev_login": allow_dev_login()}
+            "skins": G.SKINS, "max_level": G.MAX_LEVEL, "currency": G.CURRENCY, "daily_rewards": G.DAILY_REWARDS, "dev_login": allow_dev_login()}
 
 
 @app.post("/api/init")
@@ -303,12 +339,22 @@ def api_admin_stats(_: Auth = Depends(require_admin)):
 
 @app.post("/api/admin/grant")
 def api_admin_grant(body: GrantBody, _: Auth = Depends(require_admin)):
-    return get_game().admin_grant(body.player_id, body.amount)
+    return get_game().admin_grant(body.target(), body.amount)
 
 
 @app.post("/api/admin/refill")
 def api_admin_refill(body: PlayerBody, _: Auth = Depends(require_admin)):
-    return get_game().admin_reset_energy(body.player_id)
+    return get_game().admin_reset_energy(body.target())
+
+
+@app.post("/api/admin/set_level")
+def api_admin_set_level(body: LevelBody, _: Auth = Depends(require_admin)):
+    return get_game().admin_set_level(body.target(), body.level)
+
+
+@app.get("/api/admin/players")
+def api_admin_players(q: str = "", limit: int = 50, _: Auth = Depends(require_admin)):
+    return get_game().admin_players(q, limit)
 
 
 @app.post("/tg/webhook")

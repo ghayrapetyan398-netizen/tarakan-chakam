@@ -1,4 +1,4 @@
-"""Обработчики Telegram-бота TARAKAN CHAKAM (aiogram 3)."""
+"""Обработчики Telegram-бота TaraCoin (aiogram 3)."""
 from __future__ import annotations
 
 import logging
@@ -9,12 +9,13 @@ from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import (BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, MenuButtonWebApp, Message,
                            WebAppInfo)
 
-log = logging.getLogger("tarakan.bot")
+log = logging.getLogger("taracoin.bot")
 
 WELCOME = (
-    "🪳 <b>Добро пожаловать в TARAKAN CHAKAM!</b>\n\n"
-    "Тапай по своему таракану, собирай <b>TCH</b>, прокачивай силу и энергию, "
-    "открывай новых тараканов и поднимайся в топ игроков! 🏆\n\n"
+    "🪳 <b>Добро пожаловать в TaraCoin!</b>\n\n"
+    "Тапай по своему таракану, собирай монеты <b>TARA</b>, прокачивай силу и энергию "
+    "и проходи 50 уровней! Каждые 5 уровней твой таракан эволюционирует 🔥\n\n"
+    "🏆 Поднимайся в топ игроков.\n"
     "👥 Приглашай друзей — получай бонусы за каждого.\n\n"
     "Жми кнопку ниже и начинай игру 👇"
 )
@@ -23,7 +24,7 @@ WELCOME = (
 def game_keyboard(url: str, ref: int | None = None) -> InlineKeyboardMarkup:
     app_url = url + (f"/?ref={ref}" if ref else "/")
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🪳 Играть в TARAKAN CHAKAM", web_app=WebAppInfo(url=app_url))],
+        [InlineKeyboardButton(text="🪳 Играть в TaraCoin", web_app=WebAppInfo(url=app_url))],
     ])
 
 
@@ -34,9 +35,18 @@ def parse_ref(arg: str | None) -> int | None:
 
 
 def build_router(webapp_url: str, on_referral: Callable[[dict, int], bool] | None = None,
-                 stats: Callable[[], dict] | None = None, admin_ids: set[int] | None = None) -> Router:
+                 stats: Callable[[], dict] | None = None, admin_ids: set[int] | None = None,
+                 admin_usernames: set[str] | None = None) -> Router:
     url = webapp_url.rstrip("/")
     router = Router()
+    admin_names = {n.strip().lstrip("@").lower() for n in (admin_usernames or set()) if n.strip()}
+
+    def is_admin(user) -> bool:
+        if not user:
+            return False
+        if user.id in (admin_ids or set()):
+            return True
+        return bool(user.username) and user.username.lower() in admin_names
 
     @router.message(CommandStart())
     async def start(message: Message, command: CommandObject):
@@ -53,21 +63,21 @@ def build_router(webapp_url: str, on_referral: Callable[[dict, int], bool] | Non
     @router.message(Command("help"))
     async def help_cmd(message: Message):
         await message.answer(
-            "ℹ️ <b>Как играть</b>\n\n"
-            "• Тапай по таракану — получай TCH\n"
+            "ℹ️ <b>Как играть в TaraCoin</b>\n\n"
+            "• Тапай по таракану — получай TARA\n"
             "• Энергия тратится на тапы и сама восстанавливается\n"
             "• Покупай улучшения: сила тапа, энергия, авто-тапер\n"
             "• Выполняй задания и забирай ежедневный бонус\n"
-            "• Открывай 5 уникальных тараканов в коллекции\n"
+            "• 50 уровней: каждые 5 уровней таракан эволюционирует (10 обликов) и даёт больше за тап\n"
             "• Приглашай друзей — бонус тебе и другу",
             reply_markup=game_keyboard(url), parse_mode="HTML")
 
     @router.message(Command("stats"))
     async def stats_cmd(message: Message):
-        if not stats or not message.from_user or message.from_user.id not in (admin_ids or set()):
+        if not stats or not is_admin(message.from_user):
             return
         s = stats()
-        await message.answer("📊 Статистика\n" + "\n".join(f"{k}: {v}" for k, v in s.items()))
+        await message.answer("📊 Статистика TaraCoin\n" + "\n".join(f"{k}: {v}" for k, v in s.items()))
 
     @router.message(F.text)
     async def any_text(message: Message):

@@ -20,5 +20,7 @@ services:
         value: webhook
       - key: ADMIN_IDS
         sync: false          # твой Telegram ID (можно несколько через запятую)
+      - key: ADMIN_USERNAMES
+        sync: false          # Telegram username админов через запятую, напр. GEV229
       - key: DATABASE_URL
         value: sqlite:///./data/tarakan.db

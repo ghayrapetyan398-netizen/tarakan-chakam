@@ -1,4 +1,4 @@
-"""Автотесты API TARAKAN CHAKAM:  python -m pytest -q"""
+"""Автотесты API TaraCoin:  python -m pytest -q"""
 import hashlib
 import hmac
 import json
@@ -56,10 +56,11 @@ def test_health(client):
 
 def test_frontend_and_assets(client):
     r = client.get("/")
-    assert r.status_code == 200 and "TARAKAN" in r.text
-    for name in ["main", "baby", "gangster", "cyber", "king"]:
-        a = client.get(f"/assets/{name}-roach.jpg")
-        assert a.status_code == 200 and a.headers["content-type"] == "image/jpeg"
+    assert r.status_code == 200 and "TaraCoin" in r.text and "TARAKAN" not in r.text
+    for lvl in [1, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50]:
+        a = client.get(f"/assets/roach-lvl{lvl}.png")
+        assert a.status_code == 200 and a.headers["content-type"] == "image/png", lvl
+        assert a.content[:8] == b"\x89PNG\r\n\x1a\n"
     assert client.get("/static/app.js").status_code == 200
     assert client.get("/static/style.css").status_code == 200
 
@@ -116,7 +117,7 @@ def test_upgrades(client, clock):
     st = client.post("/api/upgrade", json={"key": "tap"}, headers=H(5)).json()
     assert st["player"]["tap_power"] == 2 and st["player"]["balance"] == 100000 - 200
     tap = client.post("/api/tap", json={"count": 5}, headers=H(5)).json()
-    assert tap["earned"] == 10
+    assert tap["earned"] == int(5 * 2 * tap["player"]["mult"]) and tap["player"]["mult"] > 1  # ур. 11 -> эволюция x1.4
     st = client.post("/api/upgrade", json={"key": "energy"}, headers=H(5)).json()
     assert st["player"]["max_energy"] == 750
     st = client.post("/api/upgrade", json={"key": "regen"}, headers=H(5)).json()
@@ -155,22 +156,68 @@ def test_tasks_and_daily(client, clock):
     assert r["reward"] == 500 and r["player"]["daily_streak"] == 1
 
 
-def test_collection_unlock_and_equip(client):
+def test_collection_evolution_unlock_and_equip(client):
     init(client, 7)
     sk = client.get("/api/skins", headers=H(7)).json()
-    assert len(sk["skins"]) == 5 and sk["active"] == "main"
-    assert client.post("/api/skins/equip", json={"skin_id": "baby"}, headers=H(7)).status_code == 400
-    r = client.post("/api/skins/unlock", json={"skin_id": "baby"}, headers=H(7))
-    assert r.status_code == 400  # нужен уровень 2
-    client.post("/api/admin/grant", json={"player_id": -7, "amount": 10000}, headers=H(999))
-    st = client.post("/api/skins/unlock", json={"skin_id": "baby"}, headers=H(7)).json()
-    assert st["player"]["active_skin"] == "baby" and st["player"]["mult"] == 1.1 and st["player"]["balance"] == 5000
-    assert client.post("/api/skins/unlock", json={"skin_id": "baby"}, headers=H(7)).status_code == 400
-    st = client.post("/api/skins/equip", json={"skin_id": "main"}, headers=H(7)).json()
-    assert st["player"]["active_skin"] == "main"
+    assert len(sk["skins"]) == 11 and sk["active"] == "lvl1"
+    assert [s["min_level"] for s in sk["skins"]] == [1, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50]
+    assert [s["owned"] for s in sk["skins"]] == [True] + [False] * 10
+    assert all(s["image"].startswith(f"/assets/roach-{s['id']}.png") for s in sk["skins"])
+    assert client.post("/api/skins/equip", json={"skin_id": "lvl5"}, headers=H(7)).status_code == 400
+    assert client.post("/api/skins/unlock", json={"skin_id": "lvl5"}, headers=H(7)).status_code == 400
+    # набираем до 5 уровня -> автоматическая эволюция + надевается сама
+    client.post("/api/admin/grant", json={"player_id": -7, "amount": G.LEVELS[4][0]}, headers=H(999))
+    st = client.get("/api/state", headers=H(7)).json()["player"]
+    assert st["level"] == 5 and st["active_skin"] == "lvl5" and st["mult"] == 1.2
+    assert [e["id"] for e in st["evolved"]] == ["lvl5"] and st["next_stage_level"] == 10
+    assert client.get("/api/state", headers=H(7)).json()["player"]["evolved"] == []  # празднуем один раз
+    # можно вернуть старый облик, множитель остаётся от эволюции
+    st = client.post("/api/skins/equip", json={"skin_id": "lvl1"}, headers=H(7)).json()["player"]
+    assert st["active_skin"] == "lvl1" and st["mult"] == 1.2
     tasks = client.get("/api/tasks", headers=H(7)).json()["tasks"]
     assert next(t for t in tasks if t["id"] == "skin_2")["claimable"] is True
-    assert client.post("/api/skins/unlock", json={"skin_id": "king"}, headers=H(7)).status_code == 400
+    assert client.post("/api/skins/equip", json={"skin_id": "lvl50"}, headers=H(7)).status_code == 400
+    assert client.post("/api/skins/equip", json={"skin_id": "nope"}, headers=H(7)).status_code == 404
+
+
+def test_50_levels_steep_curve():
+    assert len(G.LEVELS) == 50 and G.MAX_LEVEL == 50
+    thr = [t for t, _ in G.LEVELS]
+    assert thr[0] == 0 and thr[4] <= 10_000  # ур. 1–5 доступны быстро
+    assert all(b > a * 1.1 for a, b in zip(thr[1:], thr[2:]))  # каждый уровень заметно дороже
+    assert thr[19] / thr[4] >= 100  # 5 -> 20: минимум в 100 раз дороже
+    assert thr[24] >= 5_000_000 and thr[49] >= 500_000_000  # эндгейм
+    assert len({n for _, n in G.LEVELS}) == 50
+    assert G.level_info(thr[49])["level"] == 50 and G.level_info(thr[49])["next_at"] is None
+    assert G.level_info(thr[9] - 1)["level"] == 9 and G.level_info(thr[9])["level"] == 10
+
+
+@pytest.mark.parametrize("level", [5, 10, 15, 20, 25, 30, 35, 40, 45, 50])
+def test_evolution_unlocks_every_5_levels(client, level):
+    uid = 100 + level
+    init(client, uid)
+    client.post("/api/admin/grant", json={"player_id": -uid, "amount": G.LEVELS[level - 1][0]}, headers=H(999))
+    p = client.get("/api/state", headers=H(uid)).json()["player"]
+    assert p["level"] == level and p["active_skin"] == f"lvl{level}"
+    assert p["skin_image"].startswith(f"/assets/roach-lvl{level}.png")
+    assert p["evolved"][-1]["id"] == f"lvl{level}"
+    owned = [s["id"] for s in client.get("/api/skins", headers=H(uid)).json()["skins"] if s["owned"]]
+    assert owned == [s["id"] for s in G.SKINS if s["min_level"] <= level]
+    mults = [s["mult"] for s in G.SKINS]
+    assert mults == sorted(mults) and len(set(mults)) == 11
+    # уровнем ниже следующая стадия ещё закрыта
+    if level < 50:
+        assert p["next_stage_level"] == level + 5
+
+
+def test_legacy_skin_migrates(client):
+    init(client, 60)
+    g = M.get_game()
+    g.conn.execute("UPDATE players SET active_skin='king' WHERE id=-60")
+    g.conn.execute("DELETE FROM skins WHERE player_id=-60")
+    g.conn.commit()
+    p = client.get("/api/state", headers=H(60)).json()["player"]
+    assert p["active_skin"] == "lvl1" and p["skin_image"].startswith("/assets/roach-lvl1.png")
 
 
 def test_leaderboard(client):
@@ -212,6 +259,55 @@ def test_admin(client):
     s = client.get("/api/admin/stats", headers=H(999)).json()
     assert s["players"] >= 1
     assert client.post("/api/admin/grant", json={"player_id": 12345, "amount": 5}, headers=H(999)).status_code == 404
+    for path, body in [("/api/admin/grant", {"player_id": -40, "amount": 5}), ("/api/admin/refill", {"player_id": -40}),
+                       ("/api/admin/set_level", {"player_id": -40, "level": 5})]:
+        assert client.post(path, json=body, headers=H(40)).status_code == 403
+    assert client.get("/api/admin/players", headers=H(40)).status_code == 403
+    assert init(client, 40)["player"]["is_admin"] is False
+    assert init(client, 999)["player"]["is_admin"] is True
+
+
+def test_admin_usernames(client, monkeypatch):
+    fake = "123456:TEST-not-a-real-token"
+    monkeypatch.setenv("BOT_TOKEN", fake)
+    monkeypatch.setenv("ADMIN_IDS", "")
+    monkeypatch.setenv("ADMIN_USERNAMES", " @GEV229 , other_admin")
+    assert M.admin_usernames() == {"gev229", "other_admin"}
+    assert M.is_admin_user(1, "gev229") and M.is_admin_user(1, "@Gev229") and not M.is_admin_user(1, None)
+    adm = {"X-Telegram-Init-Data": _signed_init_data(fake, {"id": 5001, "first_name": "Gev", "username": "GEV229"})}
+    usr = {"X-Telegram-Init-Data": _signed_init_data(fake, {"id": 5002, "first_name": "Vasya", "username": "vasya"})}
+    noname = {"X-Telegram-Init-Data": _signed_init_data(fake, {"id": 5003, "first_name": "NoName"})}
+    r = client.post("/api/init", json={}, headers=adm)
+    assert r.status_code == 200 and r.json()["player"]["is_admin"] is True
+    assert client.post("/api/init", json={}, headers=usr).json()["player"]["is_admin"] is False
+    assert client.post("/api/init", json={}, headers=noname).json()["player"]["is_admin"] is False
+    for h in (usr, noname):
+        assert client.get("/api/admin/stats", headers=h).status_code == 403
+        assert client.post("/api/admin/grant", json={"player": "vasya", "amount": 1}, headers=h).status_code == 403
+    s = client.get("/api/admin/stats", headers=adm)
+    assert s.status_code == 200 and s.json()["players"] == 3
+    # начисление по @username и по ID
+    r = client.post("/api/admin/grant", json={"player": "@Vasya", "amount": 777}, headers=adm)
+    assert r.status_code == 200 and r.json()["id"] == 5002 and r.json()["balance"] == 777
+    r = client.post("/api/admin/grant", json={"player": "5002", "amount": 23}, headers=adm)
+    assert r.json()["balance"] == 800
+    assert client.post("/api/admin/grant", json={"player": "@nobody", "amount": 1}, headers=adm).status_code == 404
+    assert client.post("/api/admin/grant", json={"amount": 1}, headers=adm).status_code == 400
+    # уровень и энергия
+    r = client.post("/api/admin/set_level", json={"player": "vasya", "level": 25}, headers=adm)
+    assert r.status_code == 200 and r.json()["level"] == 25 and r.json()["active_skin"] == "lvl25"
+    p = client.get("/api/state", headers=usr).json()["player"]
+    assert p["level"] == 25 and p["mult"] == 2.2 and p["evolved"] == []
+    r = client.post("/api/admin/set_level", json={"player": "vasya", "level": 7}, headers=adm)
+    assert r.json()["level"] == 7 and r.json()["active_skin"] == "lvl5"
+    assert client.post("/api/admin/set_level", json={"player": "vasya", "level": 51}, headers=adm).status_code == 422
+    client.post("/api/tap", json={"count": 50}, headers=usr)
+    r = client.post("/api/admin/refill", json={"player": "@vasya"}, headers=adm)
+    assert r.status_code == 200 and r.json()["energy"] == r.json()["max_energy"]
+    # список игроков и поиск
+    pl = client.get("/api/admin/players", headers=adm).json()
+    assert pl["total"] == 3 and {p["id"] for p in pl["players"]} == {5001, 5002, 5003}
+    assert [p["id"] for p in client.get("/api/admin/players?q=vas", headers=adm).json()["players"]] == [5002]
 
 
 def _signed_init_data(token, user, start_param=None, auth_date=None):
@@ -246,6 +342,10 @@ def test_bot_handlers_build():
     kb = game_keyboard("https://x.example", 5)
     assert kb.inline_keyboard[0][0].web_app.url == "https://x.example/?ref=5"
     assert build_router("https://x.example") is not None
+    assert "TaraCoin" in kb.inline_keyboard[0][0].text
+    from bot.handlers import WELCOME
+    assert "TaraCoin" in WELCOME and "TARAKAN" not in WELCOME
+    assert build_router("https://x.example", admin_ids={1}, admin_usernames={"@GEV229"}) is not None
 
 
 def test_index_html_is_well_formed(client):
@@ -259,7 +359,8 @@ def test_index_html_is_well_formed(client):
     assert "<\\/" not in html
     assert html.count("<script") == html.count("<" + "/script>")
     srcs = re.findall(r'(?:src|href)="(/[^"]+)"', html)
-    assert "/static/app.js?v=2" in srcs and any(s.startswith("/static/style.css") for s in srcs)
+    assert "/static/app.js?v=3" in srcs and "/static/style.css?v=3" in srcs
+    assert "<title>TaraCoin" in html and "roach-lvl1.png?v=3" in html
     for s in set(srcs):
         assert client.get(s).status_code == 200, s
     assert 'id="splash"' in html and 'id="app"' in html

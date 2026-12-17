@@ -1,4 +1,4 @@
-/* TARAKAN CHAKAM — клиент Telegram Mini App */
+/* TaraCoin — клиент Telegram Mini App */
 (() => {
   "use strict";
   window.__TC_LOADED = true;
@@ -60,8 +60,10 @@
     const local = pending + inflight;
     liveBalance = S.balance + Math.floor(local * S.tap_power * S.mult);
     liveEnergy = Math.max(0, S.energy - local * S.tap_power);
-    if (prevLevel && S.level > prevLevel) levelUp();
+    const evolved = (S.evolved || []).filter((s) => s.min_level >= 5);
     render();
+    if (evolved.length) evolveUp(evolved[evolved.length - 1]);
+    else if (prevLevel && S.level > prevLevel) levelUp();
   }
 
   function render() {
@@ -77,6 +79,8 @@
     $("lvl-fill").style.width = Math.min(100, S.level_progress * 100) + "%";
     $("regen-text").textContent = "+" + S.regen + "/сек";
     if ($("roach").getAttribute("src") !== S.skin_image) $("roach").src = S.skin_image;
+    $("roach-zone").classList.toggle("stage-mythic", /lvl(45|50)/.test(S.skin_image || ""));
+    $("evo-hint").textContent = S.next_stage_level ? "🧬 Следующая эволюция на ур. " + S.next_stage_level + " · x" + S.mult + " за тап" : "👑 Максимальная эволюция · x" + S.mult + " за тап";
     $("admin-btn").classList.toggle("hidden", !S.is_admin);
     $("daily-pill").classList.toggle("hidden", !S.daily_available);
     $("tasks-dot").classList.toggle("hidden", !S.daily_available);
@@ -195,7 +199,7 @@
     try {
       const d = await api("/api/tasks");
       const daily = d.daily;
-      $("daily-sub").textContent = daily.available ? "День " + daily.next_day + ": +" + fmt(daily.reward) + " TCH" : "Серия: " + daily.streak + " дн. Возвращайся завтра!";
+      $("daily-sub").textContent = daily.available ? "День " + daily.next_day + ": +" + fmt(daily.reward) + " TARA" : "Серия: " + daily.streak + " дн. Возвращайся завтра!";
       $("daily-btn").disabled = !daily.available;
       $("days").innerHTML = daily.rewards.map((r, i) => {
         const day = i + 1; const done = daily.available ? day < daily.next_day : day <= daily.streak;
@@ -208,7 +212,7 @@
           : t.type === "link" ? '<button class="btn" data-link="' + esc(t.url) + '" data-task="' + t.id + '">Перейти</button>'
           : '<button class="btn" data-task="' + t.id + '"' + (t.claimable ? "" : " disabled") + ">Забрать</button>";
         return '<div class="item"><div class="ico">' + t.icon + '</div><div class="body"><div class="title">' + esc(t.title) +
-          '</div><div class="sub">+' + fmt(t.reward) + " TCH · " + short(t.progress) + " / " + short(t.goal) + '</div><div class="prog"><i style="width:' + pct + '%"></i></div></div>' + btn + "</div>";
+          '</div><div class="sub">+' + fmt(t.reward) + " TARA · " + short(t.progress) + " / " + short(t.goal) + '</div><div class="prog"><i style="width:' + pct + '%"></i></div></div>' + btn + "</div>";
       }).join("");
       $("tasks").querySelectorAll("[data-task]").forEach((b) => b.addEventListener("click", async () => {
         if (b.dataset.link && !b.dataset.opened) {
@@ -217,7 +221,7 @@
           b.textContent = "Забрать"; return;
         }
         b.disabled = true;
-        await action(() => api("/api/tasks/claim", { task_id: b.dataset.task }), (st) => "🎉 +" + fmt(st.reward) + " TCH");
+        await action(() => api("/api/tasks/claim", { task_id: b.dataset.task }), (st) => "🎉 +" + fmt(st.reward) + " TARA");
         loadTasks();
       }));
     } catch (e) { toast(e.message, true); }
@@ -225,7 +229,7 @@
   $("daily-btn").addEventListener("click", async () => {
     $("daily-btn").disabled = true;
     const st = await action(() => api("/api/daily/claim", {}));
-    if (st) modal('<div style="font-size:54px">🎁</div><b>Ежедневный бонус</b><div class="big">+' + fmt(st.reward) + ' TCH</div><p class="muted">Серия: ' + st.player.daily_streak + ' дн.</p><button class="btn" data-close>Круто!</button>');
+    if (st) modal('<div style="font-size:54px">🎁</div><b>Ежедневный бонус</b><div class="big">+' + fmt(st.reward) + ' TARA</div><p class="muted">Серия: ' + st.player.daily_streak + ' дн.</p><button class="btn" data-close>Круто!</button>');
     loadTasks();
   });
 
@@ -235,21 +239,15 @@
       const d = await api("/api/skins");
       $("skins").innerHTML = d.skins.map((s) => {
         let btn;
-        if (s.active) btn = '<button class="btn ghost" disabled>✔ Активен</button>';
+        if (s.active) btn = '<button class="btn ghost" disabled>✔ Выбран</button>';
         else if (s.owned) btn = '<button class="btn" data-equip="' + s.id + '">Выбрать</button>';
-        else if (S && S.level < s.min_level) btn = '<button class="btn gold" disabled>🔒 Ур. ' + s.min_level + "</button>";
-        else btn = '<button class="btn gold" data-unlock="' + s.id + '"' + (s.can_unlock ? "" : " disabled") + ">🪙 " + short(s.cost) + "</button>";
-        return '<div class="skin' + (s.owned ? "" : " locked") + (s.active ? " active" : "") + '">' + (s.owned ? "" : '<div class="lock">🔒</div>') +
+        else btn = '<button class="btn gold" disabled>🔒 Ур. ' + s.min_level + "</button>";
+        return '<div class="skin' + (s.owned ? "" : " locked") + (s.active ? " active" : "") + (s.current_stage ? " current" : "") + '">' +
+          '<div class="lvl-tag">Ур. ' + s.min_level + "</div>" + (s.owned ? "" : '<div class="lock">🔒</div>') +
           '<img src="' + s.image + '" alt="" loading="lazy"/><div class="name">' + esc(s.name) + '</div><div class="rar r-' + s.rarity + '">' + s.rarity + " · x" + s.mult + "</div>" + btn + "</div>";
       }).join("");
       $("skins").querySelectorAll("[data-equip]").forEach((b) => b.addEventListener("click", async () => {
-        await action(() => api("/api/skins/equip", { skin_id: b.dataset.equip }), "🪳 Таракан выбран!"); loadSkins();
-      }));
-      $("skins").querySelectorAll("[data-unlock]").forEach((b) => b.addEventListener("click", async () => {
-        b.disabled = true;
-        const st = await action(() => api("/api/skins/unlock", { skin_id: b.dataset.unlock }));
-        if (st) { const s = d.skins.find((x) => x.id === b.dataset.unlock); modal('<img src="' + s.image + '"/><b>Новый таракан!</b><div class="big">' + esc(s.name) + '</div><p class="muted">' + esc(s.desc) + "<br/>Доход за тап x" + s.mult + '</p><button class="btn" data-close>Играть!</button>'); }
-        loadSkins();
+        await action(() => api("/api/skins/equip", { skin_id: b.dataset.equip }), "🪳 Облик выбран!"); loadSkins();
       }));
     } catch (e) { toast(e.message, true); }
   }
@@ -279,7 +277,7 @@
   }
   $("share-btn").addEventListener("click", () => {
     if (!refLink) return;
-    const text = "🪳 Залетай в TARAKAN CHAKAM — тапай таракана и зарабатывай TCH! Бонус на старте 🎁";
+    const text = "🪳 Залетай в TaraCoin — тапай таракана, зарабатывай TARA и прокачай его до 50 уровня! Бонус на старте 🎁";
     const url = "https://t.me/share/url?url=" + encodeURIComponent(refLink) + "&text=" + encodeURIComponent(text);
     if (tg && tg.openTelegramLink && inTelegram) tg.openTelegramLink(url); else window.open(url, "_blank");
   });
@@ -289,21 +287,40 @@
   });
 
   // ---------- админка
+  const admTarget = () => $("adm-id").value.trim();
+  function admShow(r, msg) {
+    $("adm-result").innerHTML = msg + "<br/>" + esc(r.name) + (r.username ? " (@" + esc(r.username) + ")" : "") + " · ID " + r.id +
+      " · Ур. " + r.level + " · 🪙 " + fmt(r.balance) + " · ⚡ " + Math.floor(r.energy) + "/" + r.max_energy;
+  }
   async function loadAdmin() {
+    if (S) $("adm-me").textContent = "Твой ID: " + S.id + (S.username ? " · @" + S.username : "");
     try {
       const s = await api("/api/admin/stats");
-      const names = { players: "Игроков", active_24h: "Активных 24ч", new_24h: "Новых 24ч", total_taps: "Всего тапов", total_earned: "Всего TCH", total_balance: "TCH на балансах", referrals: "Рефералов", skins_unlocked: "Открыто скинов" };
+      const names = { players: "Игроков", active_24h: "Активных 24ч", new_24h: "Новых 24ч", total_taps: "Всего тапов", total_earned: "Всего TARA", total_balance: "TARA на балансах", referrals: "Рефералов", skins_unlocked: "Эволюций" };
       $("admin-stats").innerHTML = Object.keys(s).map((k) => '<div class="stat"><small>' + (names[k] || k) + "</small><b>" + short(s[k]) + "</b></div>").join("");
     } catch (e) { toast(e.message, true); }
+    loadPlayers();
   }
-  $("adm-grant").addEventListener("click", async () => {
-    try { const r = await api("/api/admin/grant", { player_id: Number($("adm-id").value), amount: Number($("adm-amount").value) }); toast("✅ Баланс игрока: " + fmt(r.balance)); loadAdmin(); }
-    catch (e) { toast(e.message, true); }
-  });
-  $("adm-refill").addEventListener("click", async () => {
-    try { await api("/api/admin/refill", { player_id: Number($("adm-id").value) }); toast("⚡ Энергия восстановлена"); }
-    catch (e) { toast(e.message, true); }
-  });
+  async function loadPlayers() {
+    try {
+      const d = await api("/api/admin/players?limit=50&q=" + encodeURIComponent($("adm-q").value.trim()));
+      $("adm-players").innerHTML = d.players.map((p) => '<div class="item" data-pick="' + p.id + '"><div class="body"><div class="title">' + esc(p.name) +
+        (p.username ? ' <span class="muted">@' + esc(p.username) + "</span>" : "") + '</div><div class="sub">ID ' + p.id + " · Ур. " + p.level + " · тапов " + short(p.taps) +
+        '</div></div><div class="score">' + short(p.balance) + "</div></div>").join("") || '<p class="muted center">Никого не найдено</p>';
+      $("adm-players").querySelectorAll("[data-pick]").forEach((el) => el.addEventListener("click", () => { $("adm-id").value = el.dataset.pick; haptic("light"); toast("🎯 Выбран игрок " + el.dataset.pick); }));
+    } catch (e) { toast(e.message, true); }
+  }
+  async function admCall(path, body, msg) {
+    if (!body.player) { toast("Укажи ID или @username игрока", true); return; }
+    try { const r = await api(path, body); admShow(r, msg); toast(msg); haptic("ok"); loadPlayers(); if (S && r.id === S.id) api("/api/state").then(applyState).catch(() => {}); }
+    catch (e) { haptic("error"); toast(e.message, true); }
+  }
+  $("adm-self").addEventListener("click", () => { if (S) $("adm-id").value = String(S.id); });
+  $("adm-grant").addEventListener("click", () => admCall("/api/admin/grant", { player: admTarget(), amount: Number($("adm-amount").value) || 0 }, "✅ TARA начислены"));
+  $("adm-refill").addEventListener("click", () => admCall("/api/admin/refill", { player: admTarget() }, "⚡ Энергия восстановлена"));
+  $("adm-setlevel").addEventListener("click", () => admCall("/api/admin/set_level", { player: admTarget(), level: Number($("adm-level").value) || 1 }, "🏅 Уровень установлен"));
+  $("adm-search").addEventListener("click", loadPlayers);
+  $("adm-q").addEventListener("keydown", (e) => { if (e.key === "Enter") loadPlayers(); });
 
   // ---------- UI helpers
   let toastTimer;
@@ -311,11 +328,18 @@
     const t = $("toast"); t.textContent = msg; t.classList.toggle("err", !!err); t.classList.add("show");
     clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove("show"), 2200);
   }
-  function modal(html) {
+  function modal(html, cls) {
+    $("modal-box").className = "modal-box" + (cls ? " " + cls : "");
     $("modal-box").innerHTML = html; $("modal").classList.remove("hidden");
     $("modal-box").querySelectorAll("[data-close]").forEach((b) => b.addEventListener("click", () => $("modal").classList.add("hidden")));
   }
   $("modal").addEventListener("click", (e) => { if (e.target.id === "modal") $("modal").classList.add("hidden"); });
+  function evolveUp(s) {
+    haptic("ok");
+    const z = $("roach-zone"); z.classList.remove("evolve"); void z.offsetWidth; z.classList.add("evolve");
+    modal('<img src="' + s.image + '" alt=""/><b>🧬 ЭВОЛЮЦИЯ! Ур. ' + s.min_level + '</b><div class="big">' + esc(s.name) + '</div><p class="muted">' + esc(s.desc) +
+      '<br/>Доход за тап теперь <b class="gold">x' + s.mult + '</b></p><button class="btn gold" data-close>Круто!</button>', "evo");
+  }
   function levelUp() {
     haptic("ok");
     modal('<div style="font-size:54px">🏅</div><b>Новый уровень!</b><div class="big">Ур. ' + S.level + '</div><p class="muted">Теперь ты — ' + esc(S.level_name) + '</p><button class="btn" data-close>Вперёд!</button>');
@@ -336,8 +360,8 @@
       applyState(st);
       $("splash").classList.add("hidden"); $("app").classList.remove("hidden");
       if (!inTelegram) toast("🌐 Браузерный режим (вне Telegram)");
-      if (st.is_new && st.referred_by) modal('<div style="font-size:54px">🎉</div><b>Тебя пригласил друг!</b><div class="big">+' + fmt(st.player.balance) + ' TCH</div><button class="btn" data-close>Начать</button>');
-      else if (st.offline_earned > 0) modal('<div style="font-size:54px">🤖</div><b>Пока тебя не было</b><div class="big">+' + fmt(st.offline_earned) + ' TCH</div><p class="muted">Авто-тапер работал за тебя</p><button class="btn" data-close>Забрать</button>');
+      if (st.is_new && st.referred_by) modal('<div style="font-size:54px">🎉</div><b>Тебя пригласил друг!</b><div class="big">+' + fmt(st.player.balance) + ' TARA</div><button class="btn" data-close>Начать</button>');
+      else if (st.offline_earned > 0) modal('<div style="font-size:54px">🤖</div><b>Пока тебя не было</b><div class="big">+' + fmt(st.offline_earned) + ' TARA</div><p class="muted">Авто-тапер работал за тебя</p><button class="btn" data-close>Забрать</button>');
       requestAnimationFrame(tick);
       setInterval(() => { if (pending === 0 && !flushing && !document.hidden) api("/api/state").then(applyState).catch(() => {}); }, 30000);
     } catch (e) { fatal(e.message); }

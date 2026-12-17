@@ -4,17 +4,17 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
   <meta name="theme-color" content="#050805" />
-  <title>TARAKAN CHAKAM 🪳</title>
-  <link rel="icon" href="/assets/main-roach.jpg" />
+  <title>TaraCoin 🪳</title>
+  <link rel="icon" href="/assets/roach-lvl50.png?v=3" />
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
-  <link rel="stylesheet" href="/static/style.css?v=2" />
+  <link rel="stylesheet" href="/static/style.css?v=3" />
 </head>
 <body>
   <div id="splash" class="splash">
-    <div class="logo big"><span class="logo-t">TARAKAN</span><span class="logo-c">CHAKAM</span></div>
-    <img src="/assets/main-roach.jpg" class="splash-roach" alt="" />
+    <div class="logo big"><span class="logo-t">TARA</span><span class="logo-c">COIN</span></div>
+    <img src="/assets/roach-lvl50.png?v=3" class="splash-roach" alt="" />
     <div class="loader"><div></div></div>
-    <p id="splash-msg" class="muted">Загружаем тараканью вселенную…</p>
+    <p id="splash-msg" class="muted">Загружаем TaraCoin…</p>
   </div>
 
   <div id="app" class="app hidden">
@@ -26,7 +26,7 @@
           <div class="me-level" id="me-level">Ур. 1 · Личинка</div>
         </div>
       </div>
-      <div class="logo small"><span class="logo-t">TARAKAN</span><span class="logo-c">CHAKAM</span></div>
+      <div class="logo small"><span class="logo-t">TARA</span><span class="logo-c">COIN</span></div>
       <button class="icon-btn hidden" id="admin-btn" title="Админ">🛠</button>
     </header>
 
@@ -41,13 +41,14 @@
             <div class="stat"><small>Множитель</small><b id="s-mult">x1</b></div>
           </div>
           <div class="lvl-bar"><div class="lvl-fill" id="lvl-fill"></div></div>
-          <div class="lvl-text"><span id="lvl-name">Личинка</span><span id="lvl-next">0 / 2 000</span></div>
+          <div class="lvl-text"><span id="lvl-name">Личинка I</span><span id="lvl-next">0 / 1 000</span></div>
+          <div class="evo-hint" id="evo-hint">🧬 Эволюция на ур. 5</div>
         </div>
 
         <div class="roach-zone" id="roach-zone">
           <div class="roach-glow"></div>
           <div class="roach-ring"></div>
-          <img id="roach" class="roach" src="/assets/main-roach.jpg" alt="Таракан" draggable="false" />
+          <img id="roach" class="roach" src="/assets/roach-lvl1.png?v=3" alt="Таракан" draggable="false" />
         </div>
 
         <div class="energy">
@@ -60,7 +61,7 @@
       <!-- АПГРЕЙДЫ -->
       <section class="page" data-page="boost">
         <h2>⬆️ Улучшения</h2>
-        <p class="muted center">Баланс: <b class="gold" id="boost-balance">0</b> TCH</p>
+        <p class="muted center">Баланс: <b class="gold" id="boost-balance">0</b> TARA</p>
         <div id="upgrades" class="list"></div>
       </section>
 
@@ -77,8 +78,8 @@
 
       <!-- КОЛЛЕКЦИЯ -->
       <section class="page" data-page="collection">
-        <h2>🃏 Коллекция</h2>
-        <p class="muted center">Каждый таракан увеличивает доход за тап</p>
+        <h2>🧬 Эволюция</h2>
+        <p class="muted center">Каждые 5 уровней таракан эволюционирует и даёт больше монет за тап. Открытые облики можно менять.</p>
         <div id="skins" class="grid"></div>
       </section>
 
@@ -93,7 +94,7 @@
       <section class="page" data-page="friends">
         <h2>👥 Друзья</h2>
         <div class="card ref-card">
-          <p>Пригласи друга и получи <b class="gold" id="ref-bonus">5 000</b> TCH.<br/>Друг получит <b class="gold" id="ref-bonus-friend">2 500</b> TCH на старте!</p>
+          <p>Пригласи друга и получи <b class="gold" id="ref-bonus">5 000</b> TARA.<br/>Друг получит <b class="gold" id="ref-bonus-friend">2 500</b> TARA на старте!</p>
           <div class="ref-link" id="ref-link">—</div>
           <div class="row">
             <button class="btn" id="share-btn">📨 Пригласить</button>
@@ -108,11 +109,23 @@
       <section class="page" data-page="admin">
         <h2>🛠 Админ-панель</h2>
         <div id="admin-stats" class="grid stats-grid"></div>
-        <div class="card">
-          <b>Начислить TCH игроку</b>
-          <input id="adm-id" placeholder="ID игрока" inputmode="numeric" />
+        <p class="muted center" id="adm-me"></p>
+        <div class="card admin-card">
+          <b>🎯 Игрок</b>
+          <input id="adm-id" placeholder="ID или @username игрока" autocomplete="off" />
+          <div class="row"><button class="btn ghost" id="adm-self">Я</button><button class="btn ghost" id="adm-refill">⚡ Энергия</button></div>
+          <b>🪙 Начислить TARA</b>
           <input id="adm-amount" placeholder="Сумма (может быть отрицательной)" inputmode="numeric" />
-          <div class="row"><button class="btn" id="adm-grant">Начислить</button><button class="btn ghost" id="adm-refill">⚡ Восстановить энергию</button></div>
+          <button class="btn" id="adm-grant">Начислить</button>
+          <b>🏅 Уровень (1–50)</b>
+          <input id="adm-level" placeholder="Уровень" inputmode="numeric" />
+          <button class="btn gold" id="adm-setlevel">Установить уровень</button>
+          <div class="muted" id="adm-result"></div>
+        </div>
+        <div class="card admin-card">
+          <b>👥 Игроки</b>
+          <div class="row"><input id="adm-q" placeholder="Поиск: ID, @username или имя" autocomplete="off" /><button class="btn ghost" id="adm-search">🔍</button></div>
+          <div id="adm-players" class="list"></div>
         </div>
       </section>
     </main>
@@ -121,7 +134,7 @@
       <button class="tab active" data-go="tap"><span>🪳</span>Тап</button>
       <button class="tab" data-go="boost"><span>⬆️</span>Буст</button>
       <button class="tab" data-go="tasks"><span>✅</span>Задания<i class="dot hidden" id="tasks-dot"></i></button>
-      <button class="tab" data-go="collection"><span>🃏</span>Коллекция</button>
+      <button class="tab" data-go="collection"><span>🧬</span>Эволюция</button>
       <button class="tab" data-go="top"><span>🏆</span>Топ</button>
       <button class="tab" data-go="friends"><span>👥</span>Друзья</button>
     </nav>
@@ -129,7 +142,7 @@
 
   <div id="toast" class="toast"></div>
   <div id="modal" class="modal hidden"><div class="modal-box" id="modal-box"></div></div>
-  <script src="/static/app.js?v=2"></script>
+  <script src="/static/app.js?v=3"></script>
   <script>
     // Страховка: если app.js не загрузился, показываем понятную ошибку вместо пустого экрана
     setTimeout(function () {

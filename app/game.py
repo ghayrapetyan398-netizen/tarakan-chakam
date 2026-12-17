@@ -1,4 +1,4 @@
-"""TARAKAN CHAKAM — игровая логика и база данных (SQLite)."""
+"""TaraCoin — игровая логика и база данных (SQLite)."""
 from __future__ import annotations
 
 import math
@@ -25,37 +25,106 @@ REF_BONUS_INVITER = 5000
 DAILY_REWARDS = [500, 1000, 2000, 3500, 5000, 7500, 10000]
 
 UPGRADES = {
-    "tap": {"name": "Сила тапа", "desc": "+1 TCH за каждый тап", "emoji": "👊", "base": 200, "growth": 1.6, "max": 30},
+    "tap": {"name": "Сила тапа", "desc": "+1 TARA за каждый тап", "emoji": "👊", "base": 200, "growth": 1.6, "max": 30},
     "energy": {"name": "Запас энергии", "desc": "+250 к максимальной энергии", "emoji": "🔋", "base": 300, "growth": 1.55, "max": 30},
     "regen": {"name": "Быстрое восстановление", "desc": "+1 энергии в секунду", "emoji": "⚡", "base": 500, "growth": 1.7, "max": 20},
     "auto": {"name": "Авто-тапер", "desc": "Пассивный доход, даже когда тебя нет", "emoji": "🤖", "base": 1000, "growth": 1.65, "max": 30},
 }
 
-LEVELS = [
-    (0, "Личинка"), (2_000, "Малыш"), (15_000, "Уличный"), (75_000, "Гангстер"),
-    (250_000, "Кибер-боец"), (1_000_000, "Авторитет"), (3_000_000, "Барон"),
-    (10_000_000, "Король"), (50_000_000, "Император"), (200_000_000, "Легенда"),
-]
+CURRENCY = "TARA"
 
+
+def _nice(x: float) -> int:
+    """Округление порога до 2 значащих цифр (1 234 567 -> 1 200 000)."""
+    if x < 100:
+        return int(round(x))
+    mag = 10 ** (len(str(int(x))) - 2)
+    return int(round(x / mag) * mag)
+
+
+def _level_thresholds() -> list[int]:
+    """50 уровней с крутой экспоненциальной кривой.
+
+    1–5   — быстрый старт (первая эволюция за пару сессий),
+    5–20  — каждый уровень в ~1.45 раза дороже,
+    20–35 — ×1.25 за уровень (серьёзная прокачка),
+    35–50 — ×1.18 за уровень (эндгейм: 50-й уровень ≈ 1 млрд TARA).
+    """
+    out = [0, 1_000, 2_500, 5_000, 10_000]
+    for n in range(6, 51):
+        factor = 1.45 if n <= 20 else 1.25 if n <= 35 else 1.18
+        out.append(out[-1] * factor)
+    return [_nice(x) for x in out]
+
+
+# Ранги: 10 эпох по 5 уровней, каждая эпоха = новый облик таракана
+_TIERS = ["Личинка", "Уличный", "Спортсмен", "Хулиган", "Модник", "Босс", "Король", "Кибер-боец", "Мафиози", "Тёмный рыцарь"]
+_ROMAN = ["I", "II", "III", "IV", "V"]
+
+
+def _level_names() -> list[str]:
+    names = []
+    for lvl in range(1, 51):
+        if lvl == 50:
+            names.append("Золотой Император")
+        elif lvl < 5:
+            names.append(f"{_TIERS[0]} {_ROMAN[lvl - 1]}")
+        else:
+            names.append(f"{_TIERS[lvl // 5]} {_ROMAN[lvl % 5]}")
+    return names
+
+
+LEVELS = list(zip(_level_thresholds(), _level_names()))
+MAX_LEVEL = len(LEVELS)
+
+# Эволюция таракана: новый облик каждые 5 уровней. Открывается автоматически при достижении уровня.
+# Множитель дохода берётся от самой высокой открытой стадии (облик можно менять как скин).
 SKINS = [
-    {"id": "main", "name": "Чак", "rarity": "Обычный", "desc": "Главный герой. Уличный таракан с характером.", "image": "/assets/main-roach.jpg", "cost": 0, "min_level": 1, "mult": 1.0},
-    {"id": "baby", "name": "Малыш Чак", "rarity": "Редкий", "desc": "Маленький, но очень быстрый.", "image": "/assets/baby-roach.jpg", "cost": 5_000, "min_level": 2, "mult": 1.1},
-    {"id": "gangster", "name": "Гангстер", "rarity": "Эпический", "desc": "Держит весь район под контролем.", "image": "/assets/gangster-roach.jpg", "cost": 30_000, "min_level": 3, "mult": 1.25},
-    {"id": "cyber", "name": "Кибер-Таракан", "rarity": "Легендарный", "desc": "Таракан из будущего с имплантами.", "image": "/assets/cyber-roach.jpg", "cost": 150_000, "min_level": 5, "mult": 1.5},
-    {"id": "king", "name": "Король Тараканов", "rarity": "Мифический", "desc": "Правитель всех тараканов мира.", "image": "/assets/king-roach.jpg", "cost": 750_000, "min_level": 7, "mult": 2.0},
+    {"id": "lvl1", "name": "Малыш Чак", "rarity": "Обычный", "desc": "С этого всё начинается. Маленький, но голодный до монет.", "min_level": 1, "mult": 1.0},
+    {"id": "lvl5", "name": "Уличный Чак", "rarity": "Обычный", "desc": "Первый спортивный костюм и уверенность на районе.", "min_level": 5, "mult": 1.2},
+    {"id": "lvl10", "name": "Спортсмен", "rarity": "Обычный", "desc": "Руки скрещены, взгляд из-под очков. Уважение растёт.", "min_level": 10, "mult": 1.4},
+    {"id": "lvl15", "name": "Хулиган", "rarity": "Редкий", "desc": "Худи, цепь и фирменный жест. Улица знает его имя.", "min_level": 15, "mult": 1.6},
+    {"id": "lvl20", "name": "Модник", "rarity": "Редкий", "desc": "Брендовая куртка и золото — деньги пошли.", "min_level": 20, "mult": 1.9},
+    {"id": "lvl25", "name": "Босс", "rarity": "Эпический", "desc": "Строгий костюм и галстук. Теперь он решает вопросы.", "min_level": 25, "mult": 2.2},
+    {"id": "lvl30", "name": "Король", "rarity": "Эпический", "desc": "Корона, мантия и скипетр. Правит тараканьим королевством.", "min_level": 30, "mult": 2.6},
+    {"id": "lvl35", "name": "Кибер-Чак", "rarity": "Легендарный", "desc": "Неоновые импланты и наушники из будущего.", "min_level": 35, "mult": 3.0},
+    {"id": "lvl40", "name": "Мафиози", "rarity": "Легендарный", "desc": "Шуба, сигара и доллар на шее. Дон тараканьего мира.", "min_level": 40, "mult": 3.5},
+    {"id": "lvl45", "name": "Тёмный рыцарь", "rarity": "Мифический", "desc": "Броня с золотым светом и плащ. Почти легенда.", "min_level": 45, "mult": 4.2},
+    {"id": "lvl50", "name": "Золотой Император", "rarity": "Мифический", "desc": "Сияющая золотая броня и корона. Вершина эволюции.", "min_level": 50, "mult": 5.0},
 ]
+for _s in SKINS:
+    _s["image"] = f"/assets/roach-{_s['id']}.png?v=3"
+    _s["cost"] = 0
+    _s["stage"] = SKINS.index(_s)
 SKIN_BY_ID = {s["id"]: s for s in SKINS}
+DEFAULT_SKIN = "lvl1"
+
+
+def stage_for_level(level: int) -> dict:
+    """Самая высокая стадия эволюции, доступная на этом уровне."""
+    best = SKINS[0]
+    for s in SKINS:
+        if level >= s["min_level"]:
+            best = s
+    return best
+
+
+def skin_of(skin_id: str | None) -> dict:
+    return SKIN_BY_ID.get(skin_id or "", SKINS[0])
 
 TASKS = [
     {"id": "tap_100", "title": "Сделай 100 тапов", "icon": "👆", "type": "taps", "goal": 100, "reward": 500},
     {"id": "tap_1000", "title": "Сделай 1 000 тапов", "icon": "🔥", "type": "taps", "goal": 1000, "reward": 3000},
     {"id": "tap_10000", "title": "Сделай 10 000 тапов", "icon": "💪", "type": "taps", "goal": 10000, "reward": 25000},
-    {"id": "earn_10k", "title": "Заработай 10 000 TCH", "icon": "💰", "type": "earned", "goal": 10000, "reward": 2000},
-    {"id": "earn_100k", "title": "Заработай 100 000 TCH", "icon": "💎", "type": "earned", "goal": 100000, "reward": 15000},
+    {"id": "earn_10k", "title": "Заработай 10 000 TARA", "icon": "💰", "type": "earned", "goal": 10000, "reward": 2000},
+    {"id": "earn_100k", "title": "Заработай 100 000 TARA", "icon": "💎", "type": "earned", "goal": 100000, "reward": 15000},
     {"id": "upgrade_1", "title": "Купи первое улучшение", "icon": "⬆️", "type": "upgrades", "goal": 1, "reward": 1000},
     {"id": "upgrade_10", "title": "Купи 10 улучшений", "icon": "🚀", "type": "upgrades", "goal": 10, "reward": 10000},
-    {"id": "skin_2", "title": "Открой нового таракана", "icon": "🪳", "type": "skins", "goal": 2, "reward": 3000},
+    {"id": "skin_2", "title": "Первая эволюция таракана (ур. 5)", "icon": "🪳", "type": "skins", "goal": 2, "reward": 3000},
     {"id": "level_3", "title": "Достигни 3 уровня", "icon": "🏅", "type": "level", "goal": 3, "reward": 5000},
+    {"id": "level_10", "title": "Достигни 10 уровня", "icon": "🥈", "type": "level", "goal": 10, "reward": 50000},
+    {"id": "level_20", "title": "Достигни 20 уровня", "icon": "🥇", "type": "level", "goal": 20, "reward": 750000},
+    {"id": "level_30", "title": "Достигни 30 уровня", "icon": "👑", "type": "level", "goal": 30, "reward": 5000000},
     {"id": "invite_1", "title": "Пригласи 1 друга", "icon": "👥", "type": "refs", "goal": 1, "reward": 5000},
     {"id": "invite_5", "title": "Пригласи 5 друзей", "icon": "🎉", "type": "refs", "goal": 5, "reward": 30000},
 ]
@@ -92,7 +161,8 @@ def passive_per_hour(p) -> int:
 
 
 def skin_mult(p) -> float:
-    return SKIN_BY_ID.get(p["active_skin"], SKINS[0])["mult"]
+    """Множитель от самой высокой стадии эволюции (зависит от уровня, а не от выбранного облика)."""
+    return stage_for_level(level_info(p["total_earned"])["level"])["mult"]
 
 
 def earn_per_tap(p) -> int:
@@ -222,13 +292,13 @@ class Game:
         if referrer_id and int(referrer_id) != pid and self._get(int(referrer_id)):
             ref = int(referrer_id)
         self.conn.execute(
-            "INSERT INTO players (id, username, first_name, is_premium, balance, total_earned, energy, energy_ts, passive_ts, last_tap_ts, referrer_id, created_at, last_seen)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO players (id, username, first_name, is_premium, balance, total_earned, energy, energy_ts, passive_ts, last_tap_ts, referrer_id, created_at, last_seen, active_skin)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (pid, user.get("username"), user.get("first_name") or "Игрок", 1 if user.get("is_premium") else 0,
              REF_BONUS_FRIEND if ref else 0, REF_BONUS_FRIEND if ref else 0,
-             float(BASE_MAX_ENERGY), t, t, t - TAP_BUCKET / MAX_TAPS_PER_SEC, ref, t, t),
+             float(BASE_MAX_ENERGY), t, t, t - TAP_BUCKET / MAX_TAPS_PER_SEC, ref, t, t, DEFAULT_SKIN),
         )
-        self.conn.execute("INSERT OR IGNORE INTO skins VALUES (?,?,?)", (pid, "main", t))
+        self.conn.execute("INSERT OR IGNORE INTO skins VALUES (?,?,?)", (pid, DEFAULT_SKIN, t))
         if ref:
             self.conn.execute(
                 "UPDATE players SET balance=balance+?, total_earned=total_earned+? WHERE id=?",
@@ -255,8 +325,29 @@ class Game:
     def _owned_skins(self, pid: int) -> set[str]:
         return {r[0] for r in self.conn.execute("SELECT skin_id FROM skins WHERE player_id=?", (pid,))}
 
+    def _sync_evolution(self, p: dict) -> list[dict]:
+        """Открыть все стадии эволюции до текущего уровня. Новая стадия надевается автоматически."""
+        lvl = level_info(p["total_earned"])["level"]
+        owned = self._owned_skins(p["id"])
+        new = [s for s in SKINS if s["min_level"] <= lvl and s["id"] not in owned]
+        t = now()
+        for s in new:
+            self.conn.execute("INSERT OR IGNORE INTO skins VALUES (?,?,?)", (p["id"], s["id"], t))
+        if new:
+            p["active_skin"] = new[-1]["id"]
+        elif p["active_skin"] not in SKIN_BY_ID or p["active_skin"] not in owned:
+            p["active_skin"] = stage_for_level(lvl)["id"]  # старые скины из прошлой версии
+        return new
+
     def _state(self, p: dict, is_admin: bool = False) -> dict:
+        before = p["active_skin"]
+        evolved = self._sync_evolution(p)
+        if evolved or before != p["active_skin"]:
+            self._save(p)
+            self.conn.commit()
         lvl = level_info(p["total_earned"])
+        stage = stage_for_level(lvl["level"])
+        nxt_stage = next((s for s in SKINS if s["min_level"] > lvl["level"]), None)
         name = p["first_name"] or p["username"] or "Игрок"
         return {
             "player": {
@@ -265,8 +356,12 @@ class Game:
                 "energy": round(p["energy"], 2), "max_energy": max_energy(p), "regen": regen_rate(p),
                 "tap_power": tap_power(p), "mult": skin_mult(p), "earn_per_tap": earn_per_tap(p),
                 "passive_per_hour": passive_per_hour(p), "active_skin": p["active_skin"],
-                "skin_image": SKIN_BY_ID.get(p["active_skin"], SKINS[0])["image"],
-                "level": lvl["level"], "level_name": lvl["name"], "next_level_at": lvl["next_at"],
+                "skin_image": skin_of(p["active_skin"])["image"],
+                "stage": stage["stage"], "stage_id": stage["id"], "stage_name": stage["name"], "stage_image": stage["image"],
+                "next_stage_level": nxt_stage["min_level"] if nxt_stage else None,
+                "evolved": [{"id": s["id"], "name": s["name"], "image": s["image"], "min_level": s["min_level"],
+                             "mult": s["mult"], "rarity": s["rarity"], "desc": s["desc"]} for s in evolved],
+                "level": lvl["level"], "max_level": MAX_LEVEL, "level_name": lvl["name"], "next_level_at": lvl["next_at"],
                 "level_progress": lvl["progress"], "daily_streak": p["daily_streak"],
                 "daily_available": p["last_daily"] != today_str(now()),
                 "refs": self._refs(p["id"]), "is_admin": is_admin,
@@ -342,7 +437,7 @@ class Game:
                 raise GameError("Максимальный уровень")
             cost = upgrade_cost(key, lvl)
             if p["balance"] < cost:
-                raise GameError("Недостаточно TCH")
+                raise GameError("Недостаточно TARA")
             p["balance"] -= cost
             p[f"{key}_level"] = lvl + 1
             p["upgrades_bought"] += 1
@@ -441,14 +536,20 @@ class Game:
         with self.lock:
             t = now()
             p, _ = self._load(user, t)
+            before = p["active_skin"]
+            if self._sync_evolution(p) or before != p["active_skin"]:
+                self._save(p)
+                self.conn.commit()
             owned = self._owned_skins(p["id"])
             lvl = level_info(p["total_earned"])["level"]
-            return {"active": p["active_skin"], "skins": [
+            stage = stage_for_level(lvl)
+            return {"active": p["active_skin"], "level": lvl, "stage": stage["id"], "skins": [
                 {**s, "owned": s["id"] in owned, "active": s["id"] == p["active_skin"],
-                 "can_unlock": s["id"] not in owned and lvl >= s["min_level"] and p["balance"] >= s["cost"]}
+                 "current_stage": s["id"] == stage["id"], "can_unlock": False}
                 for s in SKINS]}
 
     def unlock_skin(self, user: dict, skin_id: str, is_admin: bool = False) -> dict:
+        """Эволюция открывается автоматически; этот вызов просто проверяет уровень и надевает облик."""
         s = SKIN_BY_ID.get(skin_id)
         if not s:
             raise GameError("Таракан не найден", 404)
@@ -456,26 +557,24 @@ class Game:
             t = now()
             p, _ = self._load(user, t)
             self._settle(p, t)
-            if skin_id in self._owned_skins(p["id"]):
-                raise GameError("Этот таракан уже открыт")
             if level_info(p["total_earned"])["level"] < s["min_level"]:
                 raise GameError(f"Нужен уровень {s['min_level']}")
-            if p["balance"] < s["cost"]:
-                raise GameError("Недостаточно TCH")
-            p["balance"] -= s["cost"]
+            self._sync_evolution(p)
             p["active_skin"] = skin_id
-            self.conn.execute("INSERT INTO skins VALUES (?,?,?)", (p["id"], skin_id, t))
             self._save(p)
             self.conn.commit()
             return self._state(p, is_admin)
 
     def equip_skin(self, user: dict, skin_id: str, is_admin: bool = False) -> dict:
+        if skin_id not in SKIN_BY_ID:
+            raise GameError("Таракан не найден", 404)
         with self.lock:
             t = now()
             p, _ = self._load(user, t)
             self._settle(p, t)
+            self._sync_evolution(p)
             if skin_id not in self._owned_skins(p["id"]):
-                raise GameError("Сначала открой этого таракана")
+                raise GameError(f"Откроется на уровне {SKIN_BY_ID[skin_id]['min_level']}")
             p["active_skin"] = skin_id
             self._save(p)
             self.conn.commit()
@@ -493,7 +592,7 @@ class Game:
                 (limit,)).fetchall()
             top = [{"rank": i + 1, "id": r["id"], "name": r["first_name"] or r["username"] or "Игрок",
                     "total_earned": r["total_earned"], "level": level_info(r["total_earned"])["level"],
-                    "skin_image": SKIN_BY_ID.get(r["active_skin"], SKINS[0])["image"]} for i, r in enumerate(rows)]
+                    "skin_image": skin_of(r["active_skin"])["image"]} for i, r in enumerate(rows)]
             rank = self.conn.execute(
                 "SELECT COUNT(*) FROM players WHERE total_earned > ? OR (total_earned = ? AND id < ?)",
                 (p["total_earned"], p["total_earned"], p["id"])).fetchone()[0] + 1
@@ -538,25 +637,81 @@ class Game:
                 "skins_unlocked": one("SELECT COUNT(*) FROM skins WHERE skin_id != 'main'"),
             }
 
-    def admin_grant(self, player_id: int, amount: int) -> dict:
+    def _find(self, target) -> dict:
+        """Найти игрока по ID (число) или по username (с @ или без, без учёта регистра)."""
+        raw = str(target if target is not None else "").strip()
+        if not raw:
+            raise GameError("Укажи ID или @username игрока")
+        p = None
+        if raw.lstrip("-").isdigit():
+            p = self._get(int(raw))
+        if p is None:
+            name = raw.lstrip("@").lower()
+            row = self.conn.execute("SELECT id FROM players WHERE lower(username)=? ORDER BY last_seen DESC LIMIT 1",
+                                    (name,)).fetchone()
+            p = self._get(row[0]) if row else None
+        if not p:
+            raise GameError("Игрок не найден", 404)
+        return p
+
+    def _admin_row(self, p: dict) -> dict:
+        lvl = level_info(p["total_earned"])
+        return {"id": p["id"], "name": p["first_name"] or p["username"] or "Игрок", "username": p["username"],
+                "balance": p["balance"], "total_earned": p["total_earned"], "level": lvl["level"],
+                "energy": round(p["energy"], 2), "max_energy": max_energy(p), "taps": p["taps"],
+                "active_skin": p["active_skin"], "last_seen": p["last_seen"], "created_at": p["created_at"]}
+
+    def admin_grant(self, target, amount: int) -> dict:
         with self.lock:
-            p = self._get(int(player_id))
-            if not p:
-                raise GameError("Игрок не найден", 404)
+            p = self._find(target)
             p["balance"] = max(0, p["balance"] + int(amount))
             if amount > 0:
                 p["total_earned"] += int(amount)
+            # эволюция откроется (с праздничным окном) при следующем заходе игрока
             self._save(p)
             self.conn.commit()
-            return {"id": p["id"], "balance": p["balance"], "total_earned": p["total_earned"]}
+            return self._admin_row(p)
 
-    def admin_reset_energy(self, player_id: int) -> dict:
+    def admin_reset_energy(self, target) -> dict:
         with self.lock:
-            p = self._get(int(player_id))
-            if not p:
-                raise GameError("Игрок не найден", 404)
+            p = self._find(target)
+            self._settle(p, now())
             p["energy"] = float(max_energy(p))
             p["energy_ts"] = now()
             self._save(p)
             self.conn.commit()
-            return {"id": p["id"], "energy": p["energy"]}
+            return self._admin_row(p)
+
+    def admin_set_level(self, target, level: int) -> dict:
+        """Выставить уровень: total_earned = порог уровня (баланс не меняется), эволюция синхронизируется."""
+        level = int(level)
+        if not 1 <= level <= MAX_LEVEL:
+            raise GameError(f"Уровень должен быть от 1 до {MAX_LEVEL}")
+        with self.lock:
+            p = self._find(target)
+            p["total_earned"] = LEVELS[level - 1][0]
+            # при понижении уровня убираем стадии выше нового уровня
+            higher = [s["id"] for s in SKINS if s["min_level"] > level]
+            if higher:
+                self.conn.execute("DELETE FROM skins WHERE player_id=? AND skin_id IN (%s)" % ",".join("?" * len(higher)),
+                                  [p["id"]] + higher)
+            self._sync_evolution(p)
+            if skin_of(p["active_skin"])["min_level"] > level:
+                p["active_skin"] = stage_for_level(level)["id"]
+            self._save(p)
+            self.conn.commit()
+            return self._admin_row(p)
+
+    def admin_players(self, query: str = "", limit: int = 50) -> dict:
+        with self.lock:
+            limit = max(1, min(int(limit), 200))
+            q = (query or "").strip().lstrip("@").lower()
+            if q:
+                like = f"%{q}%"
+                rows = self.conn.execute(
+                    "SELECT * FROM players WHERE CAST(id AS TEXT)=? OR lower(COALESCE(username,'')) LIKE ? OR lower(COALESCE(first_name,'')) LIKE ?"
+                    " ORDER BY last_seen DESC LIMIT ?", (q, like, like, limit)).fetchall()
+            else:
+                rows = self.conn.execute("SELECT * FROM players ORDER BY last_seen DESC LIMIT ?", (limit,)).fetchall()
+            total = self.conn.execute("SELECT COUNT(*) FROM players").fetchone()[0]
+            return {"players": [self._admin_row(dict(r)) for r in rows], "total": total}

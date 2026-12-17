@@ -24,7 +24,9 @@ async def main() -> None:
         raise SystemExit("Нужны переменные окружения BOT_TOKEN и WEBAPP_URL")
     bot = Bot(token)
     dp = Dispatcher()
-    dp.include_router(build_router(url))
+    ids = {int(x) for x in os.environ.get("ADMIN_IDS", "").replace(";", ",").split(",") if x.strip().lstrip("-").isdigit()}
+    names = {x.strip().lstrip("@").lower() for x in os.environ.get("ADMIN_USERNAMES", "").replace(";", ",").split(",") if x.strip()}
+    dp.include_router(build_router(url, admin_ids=ids, admin_usernames=names))
     await bot.delete_webhook(drop_pending_updates=False)
     await setup_bot(bot, url)
     logging.info("Бот запущен (polling)")
