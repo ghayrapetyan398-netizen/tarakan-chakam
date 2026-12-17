@@ -1,0 +1,24 @@
+# Render Blueprint: Dashboard → New → Blueprint → выбрать этот репозиторий
+services:
+  - type: web
+    name: tarakan-chakam
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT --proxy-headers --forwarded-allow-ips='*'
+    healthCheckPath: /api/health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.7
+      - key: BOT_TOKEN
+        sync: false          # вставить токен бота в Render (не в код!)
+      - key: WEBAPP_URL
+        sync: false          # https://tarakan-chakam.onrender.com (адрес сервиса)
+      - key: BOT_USERNAME
+        value: Tarakan1231_bot
+      - key: BOT_MODE
+        value: webhook
+      - key: ADMIN_IDS
+        sync: false          # твой Telegram ID (можно несколько через запятую)
+      - key: DATABASE_URL
+        value: sqlite:///./data/tarakan.db

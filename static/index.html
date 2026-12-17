@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#050805" />
+  <title>TARAKAN CHAKAM 🪳</title>
+  <link rel="icon" href="/assets/main-roach.jpg" />
+  <script src="https://telegram.org/js/telegram-web-app.js"><\/script>
+  <link rel="stylesheet" href="/static/style.css?v=1" />
+</head>
+<body>
+  <div id="splash" class="splash">
+    <div class="logo big"><span class="logo-t">TARAKAN</span><span class="logo-c">CHAKAM</span></div>
+    <img src="/assets/main-roach.jpg" class="splash-roach" alt="" />
+    <div class="loader"><div></div></div>
+    <p id="splash-msg" class="muted">Загружаем тараканью вселенную…</p>
+  </div>
+
+  <div id="app" class="app hidden">
+    <header class="topbar">
+      <div class="me">
+        <div class="avatar" id="avatar">🪳</div>
+        <div>
+          <div class="me-name" id="me-name">Игрок</div>
+          <div class="me-level" id="me-level">Ур. 1 · Личинка</div>
+        </div>
+      </div>
+      <div class="logo small"><span class="logo-t">TARAKAN</span><span class="logo-c">CHAKAM</span></div>
+      <button class="icon-btn hidden" id="admin-btn" title="Админ">🛠</button>
+    </header>
+
+    <main id="pages">
+      <!-- ТАП -->
+      <section class="page active" data-page="tap">
+        <div class="balance-wrap">
+          <div class="balance"><span class="coin">🪙</span><span id="balance">0</span></div>
+          <div class="stats-row">
+            <div class="stat"><small>За тап</small><b id="s-tap">+1</b></div>
+            <div class="stat"><small>В час</small><b id="s-hour">0</b></div>
+            <div class="stat"><small>Множитель</small><b id="s-mult">x1</b></div>
+          </div>
+          <div class="lvl-bar"><div class="lvl-fill" id="lvl-fill"></div></div>
+          <div class="lvl-text"><span id="lvl-name">Личинка</span><span id="lvl-next">0 / 2 000</span></div>
+        </div>
+
+        <div class="roach-zone" id="roach-zone">
+          <div class="roach-glow"></div>
+          <div class="roach-ring"></div>
+          <img id="roach" class="roach" src="/assets/main-roach.jpg" alt="Таракан" draggable="false" />
+        </div>
+
+        <div class="energy">
+          <div class="energy-top"><span>⚡ <b id="energy-text">500 / 500</b></span><span class="muted" id="regen-text">+1/сек</span></div>
+          <div class="energy-bar"><div class="energy-fill" id="energy-fill"></div></div>
+        </div>
+        <button class="daily-pill hidden" id="daily-pill">🎁 Ежедневный бонус ждёт тебя!</button>
+      </section>
+
+      <!-- АПГРЕЙДЫ -->
+      <section class="page" data-page="boost">
+        <h2>⬆️ Улучшения</h2>
+        <p class="muted center">Баланс: <b class="gold" id="boost-balance">0</b> TCH</p>
+        <div id="upgrades" class="list"></div>
+      </section>
+
+      <!-- ЗАДАНИЯ -->
+      <section class="page" data-page="tasks">
+        <h2>✅ Задания</h2>
+        <div class="card daily-card">
+          <div class="daily-head"><div><b>🎁 Ежедневный бонус</b><div class="muted" id="daily-sub">Заходи каждый день</div></div>
+          <button class="btn" id="daily-btn">Забрать</button></div>
+          <div class="days" id="days"></div>
+        </div>
+        <div id="tasks" class="list"></div>
+      </section>
+
+      <!-- КОЛЛЕКЦИЯ -->
+      <section class="page" data-page="collection">
+        <h2>🃏 Коллекция</h2>
+        <p class="muted center">Каждый таракан увеличивает доход за тап</p>
+        <div id="skins" class="grid"></div>
+      </section>
+
+      <!-- ТОП -->
+      <section class="page" data-page="top">
+        <h2>🏆 Топ игроков</h2>
+        <div class="card me-rank" id="me-rank"></div>
+        <div id="leaders" class="list"></div>
+      </section>
+
+      <!-- ДРУЗЬЯ -->
+      <section class="page" data-page="friends">
+        <h2>👥 Друзья</h2>
+        <div class="card ref-card">
+          <p>Пригласи друга и получи <b class="gold" id="ref-bonus">5 000</b> TCH.<br/>Друг получит <b class="gold" id="ref-bonus-friend">2 500</b> TCH на старте!</p>
+          <div class="ref-link" id="ref-link">—</div>
+          <div class="row">
+            <button class="btn" id="share-btn">📨 Пригласить</button>
+            <button class="btn ghost" id="copy-btn">📋 Копировать</button>
+          </div>
+        </div>
+        <h3>Твои друзья: <span id="ref-count">0</span></h3>
+        <div id="friends" class="list"></div>
+      </section>
+
+      <!-- АДМИН -->
+      <section class="page" data-page="admin">
+        <h2>🛠 Админ-панель</h2>
+        <div id="admin-stats" class="grid stats-grid"></div>
+        <div class="card">
+          <b>Начислить TCH игроку</b>
+          <input id="adm-id" placeholder="ID игрока" inputmode="numeric" />
+          <input id="adm-amount" placeholder="Сумма (может быть отрицательной)" inputmode="numeric" />
+          <div class="row"><button class="btn" id="adm-grant">Начислить</button><button class="btn ghost" id="adm-refill">⚡ Восстановить энергию</button></div>
+        </div>
+      </section>
+    </main>
+
+    <nav class="tabbar">
+      <button class="tab active" data-go="tap"><span>🪳</span>Тап</button>
+      <button class="tab" data-go="boost"><span>⬆️</span>Буст</button>
+      <button class="tab" data-go="tasks"><span>✅</span>Задания<i class="dot hidden" id="tasks-dot"></i></button>
+      <button class="tab" data-go="collection"><span>🃏</span>Коллекция</button>
+      <button class="tab" data-go="top"><span>🏆</span>Топ</button>
+      <button class="tab" data-go="friends"><span>👥</span>Друзья</button>
+    </nav>
+  </div>
+
+  <div id="toast" class="toast"></div>
+  <div id="modal" class="modal hidden"><div class="modal-box" id="modal-box"></div></div>
+  <script src="/static/app.js?v=1"><\/script>
+</body>
+</html>
