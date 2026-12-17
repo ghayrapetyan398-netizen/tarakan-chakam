@@ -168,3 +168,17 @@ h3{margin:18px 0 8px;font-size:16px}
 .admin-card{display:flex;flex-direction:column;gap:6px;margin-top:10px}
 .admin-card .row{margin-top:0;align-items:center}.admin-card .row input{margin:0}
 .admin-card .item{padding:10px;cursor:pointer}
+
+/* boost badge, stars shop, sponsor tasks */
+.topbar-actions{display:flex;align-items:center;gap:6px}
+.icon-btn.star-btn{background:linear-gradient(135deg,#3b2b05,#1c1604);border-color:var(--gold);color:var(--gold);box-shadow:0 0 12px rgba(255,200,61,.25)}
+.boost-pill{display:inline-flex;align-items:center;gap:6px;margin:8px auto 0;padding:6px 14px;border-radius:999px;background:linear-gradient(90deg,rgba(255,140,0,.22),rgba(255,200,61,.22));border:1px solid var(--gold);color:var(--gold2);font-weight:800;font-size:13px;box-shadow:0 0 16px rgba(255,200,61,.25)}
+.shop-banner{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 14px;margin:10px 0 14px;border-radius:16px;background:linear-gradient(135deg,rgba(255,200,61,.16),rgba(124,255,58,.1));border:1px solid var(--gold)}
+.shop-card{border-color:rgba(255,200,61,.35)!important}
+.sponsor-item{border-color:rgba(124,255,58,.45)!important;background:linear-gradient(135deg,rgba(124,255,58,.08),var(--card))!important}
+.sponsor-tag{display:inline-block;font-size:10px;padding:2px 6px;border-radius:6px;background:rgba(124,255,58,.18);color:var(--acid);font-weight:700;margin-left:6px;vertical-align:middle}
+.chk-row{display:flex;align-items:center;gap:8px;margin:6px 0 10px;font-size:14px;color:var(--text)}
+.chk-row input[type="checkbox"]{width:18px;height:18px;margin:0;accent-color:var(--acid)}
+.adm-sp-actions{display:flex;gap:6px;flex-shrink:0}
+.btn.sm{padding:6px 10px;font-size:13px;border-radius:10px}
+.btn.danger{background:rgba(255,77,94,.2);color:#ff8b96;border:1px solid rgba(255,77,94,.5)}

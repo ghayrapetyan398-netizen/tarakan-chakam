@@ -1,12 +1,14 @@
-"""TaraCoin — игровая логика и база данных (SQLite)."""
+"""TaraCoin — игровая логика и база данных (PostgreSQL + SQLite)."""
 from __future__ import annotations
 
-import math
+import logging
 import os
 import sqlite3
 import threading
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
+
+log = logging.getLogger("taracoin.db")
 
 
 def now() -> float:
@@ -33,6 +35,49 @@ UPGRADES = {
 
 CURRENCY = "TARA"
 
+# Магазин за Telegram Stars (XTR)
+STARS_SHOP = [
+    {
+        "id": "energy_full",
+        "title": "⚡ Полная энергия",
+        "desc": "Мгновенно восстанавливает энергию до 100%",
+        "emoji": "⚡",
+        "stars": 10,
+        "kind": "energy_full",
+    },
+    {
+        "id": "boost_x2_30m",
+        "title": "🔥 Буст x2 к тапам (30 мин)",
+        "desc": "Удваивает доход с каждого тапа на 30 минут",
+        "emoji": "🔥",
+        "stars": 25,
+        "kind": "boost",
+        "mult": 2.0,
+        "duration": 1800,
+    },
+    {
+        "id": "pack_250k",
+        "title": "💰 +250 000 TARA",
+        "desc": "Мгновенное пополнение баланса на 250 000 TARA",
+        "emoji": "💰",
+        "stars": 50,
+        "kind": "coins",
+        "coins": 250_000,
+    },
+    {
+        "id": "mega_x3_2h",
+        "title": "👑 Буст x3 (2 часа) + 1 000 000 TARA",
+        "desc": "Тройной доход с тапов на 2 часа + 1 млн TARA сразу",
+        "emoji": "👑",
+        "stars": 150,
+        "kind": "mega",
+        "mult": 3.0,
+        "duration": 7200,
+        "coins": 1_000_000,
+    },
+]
+STARS_SHOP_BY_ID = {item["id"]: item for item in STARS_SHOP}
+
 
 def _nice(x: float) -> int:
     """Округление порога до 2 значащих цифр (1 234 567 -> 1 200 000)."""
@@ -43,13 +88,7 @@ def _nice(x: float) -> int:
 
 
 def _level_thresholds() -> list[int]:
-    """50 уровней с крутой экспоненциальной кривой.
-
-    1–5   — быстрый старт (первая эволюция за пару сессий),
-    5–20  — каждый уровень в ~1.45 раза дороже,
-    20–35 — ×1.25 за уровень (серьёзная прокачка),
-    35–50 — ×1.18 за уровень (эндгейм: 50-й уровень ≈ 1 млрд TARA).
-    """
+    """50 уровней с крутой экспоненциальной кривой."""
     out = [0, 1_000, 2_500, 5_000, 10_000]
     for n in range(6, 51):
         factor = 1.45 if n <= 20 else 1.25 if n <= 35 else 1.18
@@ -57,7 +96,6 @@ def _level_thresholds() -> list[int]:
     return [_nice(x) for x in out]
 
 
-# Ранги: 10 эпох по 5 уровней, каждая эпоха = новый облик таракана
 _TIERS = ["Личинка", "Уличный", "Спортсмен", "Хулиган", "Модник", "Босс", "Король", "Кибер-боец", "Мафиози", "Тёмный рыцарь"]
 _ROMAN = ["I", "II", "III", "IV", "V"]
 
@@ -77,8 +115,6 @@ def _level_names() -> list[str]:
 LEVELS = list(zip(_level_thresholds(), _level_names()))
 MAX_LEVEL = len(LEVELS)
 
-# Эволюция таракана: новый облик каждые 5 уровней. Открывается автоматически при достижении уровня.
-# Множитель дохода берётся от самой высокой открытой стадии (облик можно менять как скин).
 SKINS = [
     {"id": "lvl1", "name": "Малыш Чак", "rarity": "Обычный", "desc": "С этого всё начинается. Маленький, но голодный до монет.", "min_level": 1, "mult": 1.0},
     {"id": "lvl5", "name": "Уличный Чак", "rarity": "Обычный", "desc": "Первый спортивный костюм и уверенность на районе.", "min_level": 5, "mult": 1.2},
@@ -93,7 +129,7 @@ SKINS = [
     {"id": "lvl50", "name": "Золотой Император", "rarity": "Мифический", "desc": "Сияющая золотая броня и корона. Вершина эволюции.", "min_level": 50, "mult": 5.0},
 ]
 for _s in SKINS:
-    _s["image"] = f"/assets/roach-{_s['id']}.png?v=3"
+    _s["image"] = f"/assets/roach-{_s['id']}.png?v=4"
     _s["cost"] = 0
     _s["stage"] = SKINS.index(_s)
 SKIN_BY_ID = {s["id"]: s for s in SKINS}
@@ -101,7 +137,6 @@ DEFAULT_SKIN = "lvl1"
 
 
 def stage_for_level(level: int) -> dict:
-    """Самая высокая стадия эволюции, доступная на этом уровне."""
     best = SKINS[0]
     for s in SKINS:
         if level >= s["min_level"]:
@@ -111,6 +146,7 @@ def stage_for_level(level: int) -> dict:
 
 def skin_of(skin_id: str | None) -> dict:
     return SKIN_BY_ID.get(skin_id or "", SKINS[0])
+
 
 TASKS = [
     {"id": "tap_100", "title": "Сделай 100 тапов", "icon": "👆", "type": "taps", "goal": 100, "reward": 500},
@@ -161,12 +197,22 @@ def passive_per_hour(p) -> int:
 
 
 def skin_mult(p) -> float:
-    """Множитель от самой высокой стадии эволюции (зависит от уровня, а не от выбранного облика)."""
     return stage_for_level(level_info(p["total_earned"])["level"])["mult"]
 
 
-def earn_per_tap(p) -> int:
-    return max(1, int(tap_power(p) * skin_mult(p)))
+def active_boost(p, t: float | None = None) -> tuple[float, int]:
+    """Возвращает (множитель буста, оставшиеся секунды)."""
+    ts = now() if t is None else t
+    until = float(p.get("boost_until") or 0)
+    mult = float(p.get("boost_mult") or 1.0)
+    if until > ts and mult > 1.0:
+        return mult, max(1, int(until - ts))
+    return 1.0, 0
+
+
+def earn_per_tap(p, t: float | None = None) -> int:
+    b_mult, _ = active_boost(p, t)
+    return max(1, int(tap_power(p) * skin_mult(p) * b_mult))
 
 
 def level_info(total: int) -> dict:
@@ -191,79 +237,293 @@ class GameError(Exception):
         self.status = status
 
 
-# ---------------------------------------------------------------- база данных
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS players (
-    id INTEGER PRIMARY KEY,
-    username TEXT, first_name TEXT, is_premium INTEGER DEFAULT 0,
-    balance INTEGER NOT NULL DEFAULT 0,
-    total_earned INTEGER NOT NULL DEFAULT 0,
-    taps INTEGER NOT NULL DEFAULT 0,
-    energy REAL NOT NULL, energy_ts REAL NOT NULL,
-    tap_level INTEGER NOT NULL DEFAULT 0,
-    energy_level INTEGER NOT NULL DEFAULT 0,
-    regen_level INTEGER NOT NULL DEFAULT 0,
-    auto_level INTEGER NOT NULL DEFAULT 0,
-    passive_ts REAL NOT NULL,
-    last_tap_ts REAL NOT NULL,
-    upgrades_bought INTEGER NOT NULL DEFAULT 0,
-    referrer_id INTEGER,
-    active_skin TEXT NOT NULL DEFAULT 'main',
-    daily_streak INTEGER NOT NULL DEFAULT 0,
-    last_daily TEXT,
-    created_at REAL NOT NULL, last_seen REAL NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_players_total ON players(total_earned DESC);
-CREATE INDEX IF NOT EXISTS idx_players_ref ON players(referrer_id);
-CREATE TABLE IF NOT EXISTS skins (
-    player_id INTEGER NOT NULL, skin_id TEXT NOT NULL, unlocked_at REAL NOT NULL,
-    PRIMARY KEY (player_id, skin_id)
-);
-CREATE TABLE IF NOT EXISTS task_claims (
-    player_id INTEGER NOT NULL, task_id TEXT NOT NULL, claimed_at REAL NOT NULL,
-    PRIMARY KEY (player_id, task_id)
-);
-"""
+# ---------------------------------------------------------------- база данных (PostgreSQL + SQLite)
+SQLITE_SCHEMA = [
+    """CREATE TABLE IF NOT EXISTS players (
+        id INTEGER PRIMARY KEY,
+        username TEXT, first_name TEXT, is_premium INTEGER DEFAULT 0,
+        balance INTEGER NOT NULL DEFAULT 0,
+        total_earned INTEGER NOT NULL DEFAULT 0,
+        taps INTEGER NOT NULL DEFAULT 0,
+        energy REAL NOT NULL, energy_ts REAL NOT NULL,
+        tap_level INTEGER NOT NULL DEFAULT 0,
+        energy_level INTEGER NOT NULL DEFAULT 0,
+        regen_level INTEGER NOT NULL DEFAULT 0,
+        auto_level INTEGER NOT NULL DEFAULT 0,
+        passive_ts REAL NOT NULL,
+        last_tap_ts REAL NOT NULL,
+        upgrades_bought INTEGER NOT NULL DEFAULT 0,
+        referrer_id INTEGER,
+        active_skin TEXT NOT NULL DEFAULT 'lvl1',
+        daily_streak INTEGER NOT NULL DEFAULT 0,
+        last_daily TEXT,
+        boost_mult REAL NOT NULL DEFAULT 1.0,
+        boost_until REAL NOT NULL DEFAULT 0,
+        created_at REAL NOT NULL, last_seen REAL NOT NULL
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_players_total ON players(total_earned DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_players_ref ON players(referrer_id)",
+    """CREATE TABLE IF NOT EXISTS skins (
+        player_id INTEGER NOT NULL, skin_id TEXT NOT NULL, unlocked_at REAL NOT NULL,
+        PRIMARY KEY (player_id, skin_id)
+    )""",
+    """CREATE TABLE IF NOT EXISTS task_claims (
+        player_id INTEGER NOT NULL, task_id TEXT NOT NULL, claimed_at REAL NOT NULL,
+        PRIMARY KEY (player_id, task_id)
+    )""",
+    """CREATE TABLE IF NOT EXISTS sponsor_tasks (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        title TEXT NOT NULL,
+        url TEXT NOT NULL,
+        channel_username TEXT,
+        reward INTEGER NOT NULL DEFAULT 10000,
+        require_sub INTEGER NOT NULL DEFAULT 0,
+        active INTEGER NOT NULL DEFAULT 1,
+        created_at REAL NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS sponsor_claims (
+        user_id INTEGER NOT NULL,
+        task_id INTEGER NOT NULL,
+        claimed_at REAL NOT NULL,
+        PRIMARY KEY (user_id, task_id)
+    )""",
+    """CREATE TABLE IF NOT EXISTS star_purchases (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL,
+        item_id TEXT NOT NULL,
+        stars INTEGER NOT NULL,
+        payload TEXT NOT NULL,
+        charge_id TEXT UNIQUE,
+        created_at REAL NOT NULL
+    )""",
+]
+
+POSTGRES_SCHEMA = [
+    """CREATE TABLE IF NOT EXISTS players (
+        id BIGINT PRIMARY KEY,
+        username TEXT, first_name TEXT, is_premium INTEGER DEFAULT 0,
+        balance BIGINT NOT NULL DEFAULT 0,
+        total_earned BIGINT NOT NULL DEFAULT 0,
+        taps BIGINT NOT NULL DEFAULT 0,
+        energy DOUBLE PRECISION NOT NULL, energy_ts DOUBLE PRECISION NOT NULL,
+        tap_level INTEGER NOT NULL DEFAULT 0,
+        energy_level INTEGER NOT NULL DEFAULT 0,
+        regen_level INTEGER NOT NULL DEFAULT 0,
+        auto_level INTEGER NOT NULL DEFAULT 0,
+        passive_ts DOUBLE PRECISION NOT NULL,
+        last_tap_ts DOUBLE PRECISION NOT NULL,
+        upgrades_bought INTEGER NOT NULL DEFAULT 0,
+        referrer_id BIGINT,
+        active_skin TEXT NOT NULL DEFAULT 'lvl1',
+        daily_streak INTEGER NOT NULL DEFAULT 0,
+        last_daily TEXT,
+        boost_mult DOUBLE PRECISION NOT NULL DEFAULT 1.0,
+        boost_until DOUBLE PRECISION NOT NULL DEFAULT 0,
+        created_at DOUBLE PRECISION NOT NULL, last_seen DOUBLE PRECISION NOT NULL
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_players_total ON players(total_earned DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_players_ref ON players(referrer_id)",
+    """CREATE TABLE IF NOT EXISTS skins (
+        player_id BIGINT NOT NULL, skin_id TEXT NOT NULL, unlocked_at DOUBLE PRECISION NOT NULL,
+        PRIMARY KEY (player_id, skin_id)
+    )""",
+    """CREATE TABLE IF NOT EXISTS task_claims (
+        player_id BIGINT NOT NULL, task_id TEXT NOT NULL, claimed_at DOUBLE PRECISION NOT NULL,
+        PRIMARY KEY (player_id, task_id)
+    )""",
+    """CREATE TABLE IF NOT EXISTS sponsor_tasks (
+        id BIGSERIAL PRIMARY KEY,
+        title TEXT NOT NULL,
+        url TEXT NOT NULL,
+        channel_username TEXT,
+        reward BIGINT NOT NULL DEFAULT 10000,
+        require_sub INTEGER NOT NULL DEFAULT 0,
+        active INTEGER NOT NULL DEFAULT 1,
+        created_at DOUBLE PRECISION NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS sponsor_claims (
+        user_id BIGINT NOT NULL,
+        task_id BIGINT NOT NULL,
+        claimed_at DOUBLE PRECISION NOT NULL,
+        PRIMARY KEY (user_id, task_id)
+    )""",
+    """CREATE TABLE IF NOT EXISTS star_purchases (
+        id BIGSERIAL PRIMARY KEY,
+        user_id BIGINT NOT NULL,
+        item_id TEXT NOT NULL,
+        stars INTEGER NOT NULL,
+        payload TEXT NOT NULL,
+        charge_id TEXT UNIQUE,
+        created_at DOUBLE PRECISION NOT NULL
+    )""",
+]
+
+
+def is_postgres_url(url: str) -> bool:
+    return url.startswith(("postgres://", "postgresql://"))
+
+
+def normalize_postgres_url(url: str) -> str:
+    if url.startswith("postgres://"):
+        return "postgresql://" + url[len("postgres://"):]
+    return url
+
+
+def translate_sql(sql: str, is_pg: bool) -> str:
+    """Конвертирует плейсхолдеры ? -> %s для PostgreSQL."""
+    if not is_pg:
+        return sql
+    return sql.replace("?", "%s")
 
 
 def db_path_from_env() -> str:
-    url = os.environ.get("DATABASE_URL", "sqlite:///./data/tarakan.db")
+    url = os.environ.get("DATABASE_URL", "sqlite:///./data/tarakan.db").strip()
+    if is_postgres_url(url):
+        return normalize_postgres_url(url)
     if url.startswith("sqlite:///"):
         return url[len("sqlite:///"):]
     if url.startswith("sqlite://"):
         return url[len("sqlite://"):]
-    if "://" in url:
-        raise RuntimeError("Поддерживается только SQLite: DATABASE_URL=sqlite:///path/to/db")
     return url
+
+
+class _DB:
+    """Тонкая обёртка для единой работы с SQLite и PostgreSQL."""
+
+    def __init__(self, target: str):
+        self.target = target
+        self.is_pg = is_postgres_url(target)
+        self.conn = None
+        self._connect()
+        self._init_schema()
+
+    def _connect(self):
+        if self.is_pg:
+            import psycopg2
+            from psycopg2.extras import RealDictCursor
+            self._pg_cursor_factory = RealDictCursor
+            self.conn = psycopg2.connect(normalize_postgres_url(self.target), connect_timeout=15)
+            self.conn.autocommit = False
+            log.info("Подключено к PostgreSQL")
+        else:
+            path = self.target
+            if path.startswith("sqlite:///"):
+                path = path[len("sqlite:///"):]
+            elif path.startswith("sqlite://"):
+                path = path[len("sqlite://"):]
+            if path != ":memory:":
+                d = os.path.dirname(os.path.abspath(path))
+                os.makedirs(d, exist_ok=True)
+            self.conn = sqlite3.connect(path, check_same_thread=False)
+            self.conn.row_factory = sqlite3.Row
+            self.conn.execute("PRAGMA journal_mode=WAL")
+            log.info("Подключено к SQLite: %s", path)
+
+    def _ensure_conn(self):
+        if self.is_pg:
+            if self.conn is None or self.conn.closed:
+                self._connect()
+
+    def _init_schema(self):
+        stmts = POSTGRES_SCHEMA if self.is_pg else SQLITE_SCHEMA
+        for stmt in stmts:
+            self.execute(stmt)
+        # Миграция старых таблиц players (добавляем boost_mult / boost_until)
+        if self.is_pg:
+            self.execute("ALTER TABLE players ADD COLUMN IF NOT EXISTS boost_mult DOUBLE PRECISION NOT NULL DEFAULT 1.0")
+            self.execute("ALTER TABLE players ADD COLUMN IF NOT EXISTS boost_until DOUBLE PRECISION NOT NULL DEFAULT 0")
+        else:
+            for col_sql in (
+                "ALTER TABLE players ADD COLUMN boost_mult REAL NOT NULL DEFAULT 1.0",
+                "ALTER TABLE players ADD COLUMN boost_until REAL NOT NULL DEFAULT 0",
+            ):
+                try:
+                    self.execute(col_sql)
+                except sqlite3.OperationalError:
+                    pass
+        self.commit()
+
+    def _run(self, sql: str, params=(), fetch: str = "none"):
+        self._ensure_conn()
+        q = translate_sql(sql, self.is_pg)
+        if self.is_pg:
+            import psycopg2
+            for attempt in range(2):
+                try:
+                    with self.conn.cursor(cursor_factory=self._pg_cursor_factory) as cur:
+                        cur.execute(q, params)
+                        if fetch == "one":
+                            row = cur.fetchone()
+                            return dict(row) if row is not None else None
+                        if fetch == "all":
+                            return [dict(r) for r in cur.fetchall()]
+                        return None
+                except (psycopg2.OperationalError, psycopg2.InterfaceError):
+                    if attempt == 0:
+                        log.warning("Переподключение к PostgreSQL...")
+                        try:
+                            self.conn.close()
+                        except Exception:
+                            pass
+                        self._connect()
+                        continue
+                    raise
+                except Exception:
+                    try:
+                        self.conn.rollback()
+                    except Exception:
+                        pass
+                    raise
+        else:
+            cur = self.conn.execute(q, params)
+            if fetch == "one":
+                row = cur.fetchone()
+                return dict(row) if row is not None else None
+            if fetch == "all":
+                return [dict(r) for r in cur.fetchall()]
+            return None
+
+    def execute(self, sql: str, params=()):
+        self._run(sql, params, fetch="none")
+
+    def fetchone(self, sql: str, params=()) -> dict | None:
+        return self._run(sql, params, fetch="one")
+
+    def fetchall(self, sql: str, params=()) -> list[dict]:
+        return self._run(sql, params, fetch="all")
+
+    def scalar(self, sql: str, params=(), default=0):
+        row = self.fetchone(sql, params)
+        if not row:
+            return default
+        val = next(iter(row.values()))
+        return default if val is None else val
+
+    def commit(self):
+        if self.conn is not None:
+            self.conn.commit()
 
 
 class Game:
     def __init__(self, path: str):
         self.path = path
-        if path != ":memory:":
-            d = os.path.dirname(os.path.abspath(path))
-            os.makedirs(d, exist_ok=True)
-        self.conn = sqlite3.connect(path, check_same_thread=False)
-        self.conn.row_factory = sqlite3.Row
-        self.conn.execute("PRAGMA journal_mode=WAL")
-        self.conn.executescript(SCHEMA)
-        self.conn.commit()
+        self.db = _DB(path)
+        self.conn = self.db.conn
+        self.is_pg = self.db.is_pg
         self.lock = threading.RLock()
 
     # -------------------------------------------------- helpers
-    def _get(self, pid: int):
-        row = self.conn.execute("SELECT * FROM players WHERE id=?", (pid,)).fetchone()
-        return dict(row) if row else None
+    def _get(self, pid: int) -> dict | None:
+        return self.db.fetchone("SELECT * FROM players WHERE id=?", (pid,))
 
     def _save(self, p: dict) -> None:
         cols = [k for k in p.keys() if k != "id"]
-        self.conn.execute(
+        self.db.execute(
             "UPDATE players SET " + ", ".join(f"{c}=?" for c in cols) + " WHERE id=?",
             [p[c] for c in cols] + [p["id"]],
         )
 
     def _settle(self, p: dict, t: float) -> int:
-        """Восстановить энергию и начислить пассивный доход. Возвращает офлайн-доход."""
         mx = max_energy(p)
         if p["energy"] < mx:
             p["energy"] = min(mx, p["energy"] + max(0.0, t - p["energy_ts"]) * regen_rate(p))
@@ -283,6 +543,10 @@ class Game:
             if gained:
                 p["balance"] += gained
                 p["total_earned"] += gained
+        # Сброс истёкшего буста
+        if float(p.get("boost_until") or 0) <= t and float(p.get("boost_mult") or 1.0) > 1.0:
+            p["boost_mult"] = 1.0
+            p["boost_until"] = 0.0
         p["last_seen"] = t
         return gained
 
@@ -291,16 +555,16 @@ class Game:
         ref = None
         if referrer_id and int(referrer_id) != pid and self._get(int(referrer_id)):
             ref = int(referrer_id)
-        self.conn.execute(
-            "INSERT INTO players (id, username, first_name, is_premium, balance, total_earned, energy, energy_ts, passive_ts, last_tap_ts, referrer_id, created_at, last_seen, active_skin)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        self.db.execute(
+            "INSERT INTO players (id, username, first_name, is_premium, balance, total_earned, energy, energy_ts, passive_ts, last_tap_ts, referrer_id, created_at, last_seen, active_skin, boost_mult, boost_until)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (pid, user.get("username"), user.get("first_name") or "Игрок", 1 if user.get("is_premium") else 0,
              REF_BONUS_FRIEND if ref else 0, REF_BONUS_FRIEND if ref else 0,
-             float(BASE_MAX_ENERGY), t, t, t - TAP_BUCKET / MAX_TAPS_PER_SEC, ref, t, t, DEFAULT_SKIN),
+             float(BASE_MAX_ENERGY), t, t, t - TAP_BUCKET / MAX_TAPS_PER_SEC, ref, t, t, DEFAULT_SKIN, 1.0, 0.0),
         )
-        self.conn.execute("INSERT OR IGNORE INTO skins VALUES (?,?,?)", (pid, DEFAULT_SKIN, t))
+        self.db.execute("INSERT INTO skins (player_id, skin_id, unlocked_at) VALUES (?,?,?) ON CONFLICT DO NOTHING", (pid, DEFAULT_SKIN, t))
         if ref:
-            self.conn.execute(
+            self.db.execute(
                 "UPDATE players SET balance=balance+?, total_earned=total_earned+? WHERE id=?",
                 (REF_BONUS_INVITER, REF_BONUS_INVITER, ref),
             )
@@ -312,49 +576,51 @@ class Game:
         if is_new:
             p = self._create(user, t, referrer_id)
         else:
-            # обновляем имя, если поменялось
             if user.get("first_name") and user.get("first_name") != p["first_name"]:
                 p["first_name"] = user["first_name"]
             if user.get("username") is not None and user.get("username") != p["username"]:
-                p["username"] = user.get("username")
+                p["username"] = user["username"]
         return p, is_new
 
     def _refs(self, pid: int) -> int:
-        return self.conn.execute("SELECT COUNT(*) FROM players WHERE referrer_id=?", (pid,)).fetchone()[0]
+        return int(self.db.scalar("SELECT COUNT(*) FROM players WHERE referrer_id=?", (pid,), 0))
 
     def _owned_skins(self, pid: int) -> set[str]:
-        return {r[0] for r in self.conn.execute("SELECT skin_id FROM skins WHERE player_id=?", (pid,))}
+        return {r["skin_id"] for r in self.db.fetchall("SELECT skin_id FROM skins WHERE player_id=?", (pid,))}
 
     def _sync_evolution(self, p: dict) -> list[dict]:
-        """Открыть все стадии эволюции до текущего уровня. Новая стадия надевается автоматически."""
         lvl = level_info(p["total_earned"])["level"]
         owned = self._owned_skins(p["id"])
         new = [s for s in SKINS if s["min_level"] <= lvl and s["id"] not in owned]
         t = now()
         for s in new:
-            self.conn.execute("INSERT OR IGNORE INTO skins VALUES (?,?,?)", (p["id"], s["id"], t))
+            self.db.execute("INSERT INTO skins (player_id, skin_id, unlocked_at) VALUES (?,?,?) ON CONFLICT DO NOTHING", (p["id"], s["id"], t))
         if new:
             p["active_skin"] = new[-1]["id"]
         elif p["active_skin"] not in SKIN_BY_ID or p["active_skin"] not in owned:
-            p["active_skin"] = stage_for_level(lvl)["id"]  # старые скины из прошлой версии
+            p["active_skin"] = stage_for_level(lvl)["id"]
         return new
 
     def _state(self, p: dict, is_admin: bool = False) -> dict:
+        t = now()
         before = p["active_skin"]
         evolved = self._sync_evolution(p)
         if evolved or before != p["active_skin"]:
             self._save(p)
-            self.conn.commit()
+            self.db.commit()
         lvl = level_info(p["total_earned"])
         stage = stage_for_level(lvl["level"])
         nxt_stage = next((s for s in SKINS if s["min_level"] > lvl["level"]), None)
         name = p["first_name"] or p["username"] or "Игрок"
+        b_mult, b_rem = active_boost(p, t)
         return {
             "player": {
                 "id": p["id"], "name": name, "username": p["username"],
                 "balance": p["balance"], "total_earned": p["total_earned"], "taps": p["taps"],
                 "energy": round(p["energy"], 2), "max_energy": max_energy(p), "regen": regen_rate(p),
-                "tap_power": tap_power(p), "mult": skin_mult(p), "earn_per_tap": earn_per_tap(p),
+                "tap_power": tap_power(p), "mult": skin_mult(p),
+                "boost_mult": b_mult, "boost_remaining": b_rem,
+                "earn_per_tap": earn_per_tap(p, t),
                 "passive_per_hour": passive_per_hour(p), "active_skin": p["active_skin"],
                 "skin_image": skin_of(p["active_skin"])["image"],
                 "stage": stage["stage"], "stage_id": stage["id"], "stage_name": stage["name"], "stage_image": stage["image"],
@@ -363,7 +629,7 @@ class Game:
                              "mult": s["mult"], "rarity": s["rarity"], "desc": s["desc"]} for s in evolved],
                 "level": lvl["level"], "max_level": MAX_LEVEL, "level_name": lvl["name"], "next_level_at": lvl["next_at"],
                 "level_progress": lvl["progress"], "daily_streak": p["daily_streak"],
-                "daily_available": p["last_daily"] != today_str(now()),
+                "daily_available": p["last_daily"] != today_str(t),
                 "refs": self._refs(p["id"]), "is_admin": is_admin,
             },
             "upgrades": [
@@ -372,7 +638,7 @@ class Game:
                  "cost": None if p[f"{k}_level"] >= u["max"] else upgrade_cost(k, p[f"{k}_level"])}
                 for k, u in UPGRADES.items()
             ],
-            "server_time": now(),
+            "server_time": t,
         }
 
     # -------------------------------------------------- public API
@@ -382,7 +648,7 @@ class Game:
             p, is_new = self._load(user, t, referrer_id)
             offline = self._settle(p, t)
             self._save(p)
-            self.conn.commit()
+            self.db.commit()
             st = self._state(p, is_admin)
             st["is_new"] = is_new
             st["offline_earned"] = offline
@@ -395,7 +661,7 @@ class Game:
             p, _ = self._load(user, t)
             self._settle(p, t)
             self._save(p)
-            self.conn.commit()
+            self.db.commit()
             return self._state(p, is_admin)
 
     def tap(self, user: dict, count: int, is_admin: bool = False) -> dict:
@@ -410,16 +676,16 @@ class Game:
             by_rate = int(tokens)
             by_energy = int(p["energy"] // power)
             accepted = max(0, min(int(count), by_rate, by_energy))
-            earned = int(accepted * power * skin_mult(p))
+            b_mult, _ = active_boost(p, t)
+            earned = int(accepted * power * skin_mult(p) * b_mult)
             if accepted:
                 p["energy"] -= accepted * power
                 p["balance"] += earned
                 p["total_earned"] += earned
                 p["taps"] += accepted
-                # token bucket: тратим лимит скорости
                 p["last_tap_ts"] = t - (tokens - accepted) / MAX_TAPS_PER_SEC
             self._save(p)
-            self.conn.commit()
+            self.db.commit()
             st = self._state(p, is_admin)
             st["accepted"] = accepted
             st["earned"] = earned
@@ -444,7 +710,7 @@ class Game:
             if key == "energy":
                 p["energy"] += ENERGY_PER_LEVEL
             self._save(p)
-            self.conn.commit()
+            self.db.commit()
             return self._state(p, is_admin)
 
     def _task_progress(self, p: dict, task: dict, owned: set[str], refs: int) -> int:
@@ -471,8 +737,8 @@ class Game:
             p, _ = self._load(user, t)
             self._settle(p, t)
             self._save(p)
-            self.conn.commit()
-            claimed = {r[0] for r in self.conn.execute("SELECT task_id FROM task_claims WHERE player_id=?", (p["id"],))}
+            self.db.commit()
+            claimed = {r["task_id"] for r in self.db.fetchall("SELECT task_id FROM task_claims WHERE player_id=?", (p["id"],))}
             owned = self._owned_skins(p["id"])
             refs = self._refs(p["id"])
             items = []
@@ -480,7 +746,21 @@ class Game:
                 prog = self._task_progress(p, task, owned, refs)
                 items.append({**task, "progress": min(prog, task["goal"]), "claimed": task["id"] in claimed,
                               "claimable": task["id"] not in claimed and prog >= task["goal"]})
-            return {"tasks": items, "daily": self._daily_info(p, t)}
+            sp_claimed = {r["task_id"] for r in self.db.fetchall("SELECT task_id FROM sponsor_claims WHERE user_id=?", (p["id"],))}
+            sp_rows = self.db.fetchall("SELECT * FROM sponsor_tasks WHERE active = 1 ORDER BY id DESC")
+            sponsor_items = [
+                {
+                    "id": r["id"],
+                    "title": r["title"],
+                    "url": r["url"],
+                    "channel_username": r["channel_username"],
+                    "reward": r["reward"],
+                    "require_sub": bool(r["require_sub"]),
+                    "claimed": r["id"] in sp_claimed,
+                }
+                for r in sp_rows
+            ]
+            return {"tasks": items, "sponsor_tasks": sponsor_items, "daily": self._daily_info(p, t)}
 
     def _daily_info(self, p: dict, t: float) -> dict:
         today = today_str(t)
@@ -500,16 +780,16 @@ class Game:
             t = now()
             p, _ = self._load(user, t)
             self._settle(p, t)
-            if self.conn.execute("SELECT 1 FROM task_claims WHERE player_id=? AND task_id=?", (p["id"], task_id)).fetchone():
+            if self.db.fetchone("SELECT 1 AS ok FROM task_claims WHERE player_id=? AND task_id=?", (p["id"], task_id)):
                 raise GameError("Награда уже получена")
             prog = self._task_progress(p, task, self._owned_skins(p["id"]), self._refs(p["id"]))
             if prog < task["goal"]:
                 raise GameError("Задание ещё не выполнено")
-            self.conn.execute("INSERT INTO task_claims VALUES (?,?,?)", (p["id"], task_id, t))
+            self.db.execute("INSERT INTO task_claims (player_id, task_id, claimed_at) VALUES (?,?,?)", (p["id"], task_id, t))
             p["balance"] += task["reward"]
             p["total_earned"] += task["reward"]
             self._save(p)
-            self.conn.commit()
+            self.db.commit()
             st = self._state(p, is_admin)
             st["reward"] = task["reward"]
             return st
@@ -527,11 +807,177 @@ class Game:
             p["balance"] += info["reward"]
             p["total_earned"] += info["reward"]
             self._save(p)
-            self.conn.commit()
+            self.db.commit()
             st = self._state(p, is_admin)
             st["reward"] = info["reward"]
             return st
 
+    # -------------------------------------------------- рекламные (спонсорские) задания
+    def get_sponsor_task(self, task_id: int) -> dict | None:
+        with self.lock:
+            return self.db.fetchone("SELECT * FROM sponsor_tasks WHERE id=?", (int(task_id),))
+
+    def has_claimed_sponsor_task(self, user_id: int, task_id: int) -> bool:
+        with self.lock:
+            return bool(self.db.fetchone("SELECT 1 AS ok FROM sponsor_claims WHERE user_id=? AND task_id=?", (int(user_id), int(task_id))))
+
+    def claim_sponsor_task(self, user: dict, task_id: int, is_admin: bool = False) -> dict:
+        with self.lock:
+            t = now()
+            p, _ = self._load(user, t)
+            self._settle(p, t)
+            task = self.db.fetchone("SELECT * FROM sponsor_tasks WHERE id=? AND active=1", (int(task_id),))
+            if not task:
+                raise GameError("Рекламное задание не найдено или отключено", 404)
+            if self.db.fetchone("SELECT 1 AS ok FROM sponsor_claims WHERE user_id=? AND task_id=?", (p["id"], task["id"])):
+                raise GameError("Награда за это задание уже получена")
+            self.db.execute(
+                "INSERT INTO sponsor_claims (user_id, task_id, claimed_at) VALUES (?,?,?)",
+                (p["id"], task["id"], t),
+            )
+            p["balance"] += int(task["reward"])
+            p["total_earned"] += int(task["reward"])
+            self._save(p)
+            self.db.commit()
+            st = self._state(p, is_admin)
+            st["reward"] = int(task["reward"])
+            return st
+
+    def admin_list_sponsor_tasks(self) -> list[dict]:
+        with self.lock:
+            rows = self.db.fetchall("SELECT * FROM sponsor_tasks ORDER BY id DESC")
+            counts = {
+                r["task_id"]: int(r["cnt"])
+                for r in self.db.fetchall("SELECT task_id, COUNT(*) AS cnt FROM sponsor_claims GROUP BY task_id")
+            }
+            return [
+                {
+                    "id": r["id"],
+                    "title": r["title"],
+                    "url": r["url"],
+                    "channel_username": r["channel_username"],
+                    "reward": int(r["reward"]),
+                    "require_sub": bool(r["require_sub"]),
+                    "active": bool(r["active"]),
+                    "claims": counts.get(r["id"], 0),
+                    "created_at": r["created_at"],
+                }
+                for r in rows
+            ]
+
+    def admin_create_sponsor_task(
+        self,
+        title: str,
+        url: str,
+        reward: int,
+        channel_username: str | None = None,
+        require_sub: bool = False,
+    ) -> dict:
+        title = (title or "").strip()
+        url = (url or "").strip()
+        if not title:
+            raise GameError("Укажи название задания")
+        if not url.startswith(("https://", "http://")):
+            raise GameError("Ссылка должна начинаться с https://")
+        reward = int(reward)
+        if reward < 1:
+            raise GameError("Награда должна быть больше 0")
+        ch = (channel_username or "").strip()
+        if ch and not ch.startswith("@") and not ch.lstrip("-").isdigit():
+            ch = "@" + ch
+        if require_sub and not ch:
+            raise GameError("Для проверки подписки укажи @username канала")
+        with self.lock:
+            t = now()
+            row = self.db.fetchone(
+                "INSERT INTO sponsor_tasks (title, url, channel_username, reward, require_sub, active, created_at)"
+                " VALUES (?,?,?,?,?,?,?) RETURNING id",
+                (title, url, ch or None, reward, 1 if require_sub else 0, 1, t),
+            )
+            self.db.commit()
+            tid = int(row["id"])
+            return {
+                "id": tid,
+                "title": title,
+                "url": url,
+                "channel_username": ch or None,
+                "reward": reward,
+                "require_sub": bool(require_sub),
+                "active": True,
+                "claims": 0,
+                "created_at": t,
+            }
+
+    def admin_toggle_sponsor_task(self, task_id: int) -> dict:
+        with self.lock:
+            row = self.db.fetchone("SELECT * FROM sponsor_tasks WHERE id=?", (int(task_id),))
+            if not row:
+                raise GameError("Задание не найдено", 404)
+            new_active = 0 if row["active"] else 1
+            self.db.execute("UPDATE sponsor_tasks SET active=? WHERE id=?", (new_active, int(task_id)))
+            self.db.commit()
+            return {"id": int(task_id), "active": bool(new_active)}
+
+    def admin_delete_sponsor_task(self, task_id: int) -> dict:
+        with self.lock:
+            row = self.db.fetchone("SELECT id FROM sponsor_tasks WHERE id=?", (int(task_id),))
+            if not row:
+                raise GameError("Задание не найдено", 404)
+            self.db.execute("DELETE FROM sponsor_claims WHERE task_id=?", (int(task_id),))
+            self.db.execute("DELETE FROM sponsor_tasks WHERE id=?", (int(task_id),))
+            self.db.commit()
+            return {"deleted": int(task_id)}
+
+    # -------------------------------------------------- Telegram Stars (XTR)
+    def fulfill_star_purchase(
+        self,
+        user: dict,
+        item_id: str,
+        stars: int,
+        payload: str,
+        charge_id: str,
+    ) -> dict:
+        item = STARS_SHOP_BY_ID.get(item_id)
+        if not item:
+            raise GameError("Товар не найден", 404)
+        with self.lock:
+            t = now()
+            p, _ = self._load(user, t)
+            self._settle(p, t)
+            if charge_id and self.db.fetchone("SELECT id FROM star_purchases WHERE charge_id=?", (charge_id,)):
+                return {"already_fulfilled": True, "item": item, "state": self._state(p)}
+            kind = item["kind"]
+            if kind == "energy_full":
+                p["energy"] = float(max_energy(p))
+                p["energy_ts"] = t
+            elif kind == "boost":
+                cur_mult, cur_rem = active_boost(p, t)
+                new_mult = max(cur_mult, float(item["mult"]))
+                base_until = max(t, float(p.get("boost_until") or 0)) if cur_rem > 0 else t
+                p["boost_mult"] = new_mult
+                p["boost_until"] = base_until + float(item["duration"])
+            elif kind == "coins":
+                coins = int(item["coins"])
+                p["balance"] += coins
+                p["total_earned"] += coins
+            elif kind == "mega":
+                coins = int(item["coins"])
+                p["balance"] += coins
+                p["total_earned"] += coins
+                cur_mult, cur_rem = active_boost(p, t)
+                new_mult = max(cur_mult, float(item["mult"]))
+                base_until = max(t, float(p.get("boost_until") or 0)) if cur_rem > 0 else t
+                p["boost_mult"] = new_mult
+                p["boost_until"] = base_until + float(item["duration"])
+            self._save(p)
+            self.db.execute(
+                "INSERT INTO star_purchases (user_id, item_id, stars, payload, charge_id, created_at) VALUES (?,?,?,?,?,?)",
+                (p["id"], item_id, int(stars), payload, charge_id or None, t),
+            )
+            self.db.commit()
+            return {"already_fulfilled": False, "item": item, "state": self._state(p)}
+
+    # -------------------------------------------------- скины, лидерборд, рефералы
     def skins(self, user: dict) -> dict:
         with self.lock:
             t = now()
@@ -539,7 +985,7 @@ class Game:
             before = p["active_skin"]
             if self._sync_evolution(p) or before != p["active_skin"]:
                 self._save(p)
-                self.conn.commit()
+                self.db.commit()
             owned = self._owned_skins(p["id"])
             lvl = level_info(p["total_earned"])["level"]
             stage = stage_for_level(lvl)
@@ -549,7 +995,6 @@ class Game:
                 for s in SKINS]}
 
     def unlock_skin(self, user: dict, skin_id: str, is_admin: bool = False) -> dict:
-        """Эволюция открывается автоматически; этот вызов просто проверяет уровень и надевает облик."""
         s = SKIN_BY_ID.get(skin_id)
         if not s:
             raise GameError("Таракан не найден", 404)
@@ -562,7 +1007,7 @@ class Game:
             self._sync_evolution(p)
             p["active_skin"] = skin_id
             self._save(p)
-            self.conn.commit()
+            self.db.commit()
             return self._state(p, is_admin)
 
     def equip_skin(self, user: dict, skin_id: str, is_admin: bool = False) -> dict:
@@ -577,7 +1022,7 @@ class Game:
                 raise GameError(f"Откроется на уровне {SKIN_BY_ID[skin_id]['min_level']}")
             p["active_skin"] = skin_id
             self._save(p)
-            self.conn.commit()
+            self.db.commit()
             return self._state(p, is_admin)
 
     def leaderboard(self, user: dict, limit: int = 50) -> dict:
@@ -586,46 +1031,44 @@ class Game:
             p, _ = self._load(user, t)
             self._settle(p, t)
             self._save(p)
-            self.conn.commit()
-            rows = self.conn.execute(
+            self.db.commit()
+            rows = self.db.fetchall(
                 "SELECT id, first_name, username, total_earned, active_skin FROM players ORDER BY total_earned DESC, id ASC LIMIT ?",
-                (limit,)).fetchall()
+                (limit,))
             top = [{"rank": i + 1, "id": r["id"], "name": r["first_name"] or r["username"] or "Игрок",
                     "total_earned": r["total_earned"], "level": level_info(r["total_earned"])["level"],
                     "skin_image": skin_of(r["active_skin"])["image"]} for i, r in enumerate(rows)]
-            rank = self.conn.execute(
+            rank = int(self.db.scalar(
                 "SELECT COUNT(*) FROM players WHERE total_earned > ? OR (total_earned = ? AND id < ?)",
-                (p["total_earned"], p["total_earned"], p["id"])).fetchone()[0] + 1
-            total = self.conn.execute("SELECT COUNT(*) FROM players").fetchone()[0]
+                (p["total_earned"], p["total_earned"], p["id"]), 0)) + 1
+            total = int(self.db.scalar("SELECT COUNT(*) FROM players", (), 0))
             return {"top": top, "me": {"rank": rank, "total_earned": p["total_earned"], "id": p["id"]}, "players": total}
 
     def referrals(self, user: dict, bot_username: str) -> dict:
         with self.lock:
             t = now()
             p, _ = self._load(user, t)
-            rows = self.conn.execute(
+            rows = self.db.fetchall(
                 "SELECT first_name, username, total_earned, created_at FROM players WHERE referrer_id=? ORDER BY created_at DESC LIMIT 100",
-                (p["id"],)).fetchall()
+                (p["id"],))
             link = f"https://t.me/{bot_username}?start=ref_{p['id']}" if bot_username else ""
             return {"link": link, "count": self._refs(p["id"]), "bonus_inviter": REF_BONUS_INVITER,
                     "bonus_friend": REF_BONUS_FRIEND,
                     "friends": [{"name": r["first_name"] or r["username"] or "Игрок", "total_earned": r["total_earned"]} for r in rows]}
 
     def register_referral(self, user: dict, referrer_id: int) -> bool:
-        """Вызывается ботом при /start ref_X: создаёт игрока сразу с пригласившим."""
         with self.lock:
             if self._get(int(user["id"])):
                 return False
             p = self._create(user, now(), referrer_id)
-            self.conn.commit()
+            self.db.commit()
             return p["referrer_id"] is not None
 
-    # -------------------------------------------------- админка
+    # -------------------------------------------------- админка и миграция
     def admin_stats(self) -> dict:
         with self.lock:
             t = now()
-            c = self.conn
-            one = lambda q, *a: c.execute(q, a).fetchone()[0] or 0
+            one = lambda q, *a: int(self.db.scalar(q, a, 0))
             return {
                 "players": one("SELECT COUNT(*) FROM players"),
                 "active_24h": one("SELECT COUNT(*) FROM players WHERE last_seen > ?", t - 86400),
@@ -634,11 +1077,13 @@ class Game:
                 "total_earned": one("SELECT SUM(total_earned) FROM players"),
                 "total_balance": one("SELECT SUM(balance) FROM players"),
                 "referrals": one("SELECT COUNT(*) FROM players WHERE referrer_id IS NOT NULL"),
-                "skins_unlocked": one("SELECT COUNT(*) FROM skins WHERE skin_id != 'main'"),
+                "skins_unlocked": one("SELECT COUNT(*) FROM skins WHERE skin_id != 'main' AND skin_id != 'lvl1'"),
+                "stars_earned": one("SELECT SUM(stars) FROM star_purchases"),
+                "star_purchases": one("SELECT COUNT(*) FROM star_purchases"),
+                "sponsor_tasks": one("SELECT COUNT(*) FROM sponsor_tasks WHERE active = 1"),
             }
 
     def _find(self, target) -> dict:
-        """Найти игрока по ID (число) или по username (с @ или без, без учёта регистра)."""
         raw = str(target if target is not None else "").strip()
         if not raw:
             raise GameError("Укажи ID или @username игрока")
@@ -647,9 +1092,11 @@ class Game:
             p = self._get(int(raw))
         if p is None:
             name = raw.lstrip("@").lower()
-            row = self.conn.execute("SELECT id FROM players WHERE lower(username)=? ORDER BY last_seen DESC LIMIT 1",
-                                    (name,)).fetchone()
-            p = self._get(row[0]) if row else None
+            row = self.db.fetchone(
+                "SELECT id FROM players WHERE lower(username)=? ORDER BY last_seen DESC LIMIT 1",
+                (name,),
+            )
+            p = self._get(row["id"]) if row else None
         if not p:
             raise GameError("Игрок не найден", 404)
         return p
@@ -667,9 +1114,8 @@ class Game:
             p["balance"] = max(0, p["balance"] + int(amount))
             if amount > 0:
                 p["total_earned"] += int(amount)
-            # эволюция откроется (с праздничным окном) при следующем заходе игрока
             self._save(p)
-            self.conn.commit()
+            self.db.commit()
             return self._admin_row(p)
 
     def admin_reset_energy(self, target) -> dict:
@@ -679,39 +1125,139 @@ class Game:
             p["energy"] = float(max_energy(p))
             p["energy_ts"] = now()
             self._save(p)
-            self.conn.commit()
+            self.db.commit()
             return self._admin_row(p)
 
     def admin_set_level(self, target, level: int) -> dict:
-        """Выставить уровень: total_earned = порог уровня (баланс не меняется), эволюция синхронизируется."""
         level = int(level)
         if not 1 <= level <= MAX_LEVEL:
             raise GameError(f"Уровень должен быть от 1 до {MAX_LEVEL}")
         with self.lock:
             p = self._find(target)
             p["total_earned"] = LEVELS[level - 1][0]
-            # при понижении уровня убираем стадии выше нового уровня
             higher = [s["id"] for s in SKINS if s["min_level"] > level]
             if higher:
-                self.conn.execute("DELETE FROM skins WHERE player_id=? AND skin_id IN (%s)" % ",".join("?" * len(higher)),
-                                  [p["id"]] + higher)
+                self.db.execute(
+                    "DELETE FROM skins WHERE player_id=? AND skin_id IN (%s)" % ",".join("?" * len(higher)),
+                    [p["id"]] + higher,
+                )
             self._sync_evolution(p)
             if skin_of(p["active_skin"])["min_level"] > level:
                 p["active_skin"] = stage_for_level(level)["id"]
             self._save(p)
-            self.conn.commit()
+            self.db.commit()
             return self._admin_row(p)
 
     def admin_players(self, query: str = "", limit: int = 50) -> dict:
         with self.lock:
-            limit = max(1, min(int(limit), 200))
+            limit = max(1, min(int(limit), 1000))
             q = (query or "").strip().lstrip("@").lower()
             if q:
                 like = f"%{q}%"
-                rows = self.conn.execute(
+                rows = self.db.fetchall(
                     "SELECT * FROM players WHERE CAST(id AS TEXT)=? OR lower(COALESCE(username,'')) LIKE ? OR lower(COALESCE(first_name,'')) LIKE ?"
-                    " ORDER BY last_seen DESC LIMIT ?", (q, like, like, limit)).fetchall()
+                    " ORDER BY last_seen DESC LIMIT ?", (q, like, like, limit))
             else:
-                rows = self.conn.execute("SELECT * FROM players ORDER BY last_seen DESC LIMIT ?", (limit,)).fetchall()
-            total = self.conn.execute("SELECT COUNT(*) FROM players").fetchone()[0]
-            return {"players": [self._admin_row(dict(r)) for r in rows], "total": total}
+                rows = self.db.fetchall("SELECT * FROM players ORDER BY last_seen DESC LIMIT ?", (limit,))
+            total = int(self.db.scalar("SELECT COUNT(*) FROM players", (), 0))
+            return {"players": [self._admin_row(r) for r in rows], "total": total}
+
+    def admin_import_players(self, players: list[dict]) -> dict:
+        """Идемпотентный импорт игроков из бэкапа без потери прогресса."""
+        with self.lock:
+            t = now()
+            imported = 0
+            updated = 0
+            skipped = 0
+            for raw in players:
+                if not isinstance(raw, dict) or "id" not in raw:
+                    skipped += 1
+                    continue
+                pid = int(raw["id"])
+                first_name = raw.get("first_name") or raw.get("name") or "Игрок"
+                username = raw.get("username")
+                balance = int(raw.get("balance") or 0)
+                total_earned = int(raw.get("total_earned") or 0)
+                # Если передан level выше, чем соответствует total_earned — подтягиваем минимум
+                req_lvl = raw.get("level")
+                if req_lvl is not None:
+                    lvl_idx = max(1, min(int(req_lvl), MAX_LEVEL)) - 1
+                    total_earned = max(total_earned, LEVELS[lvl_idx][0])
+                taps = int(raw.get("total_taps") if raw.get("total_taps") is not None else (raw.get("taps") or 0))
+                if raw.get("energy_level") is not None:
+                    energy_level = max(0, int(raw["energy_level"]))
+                elif raw.get("max_energy") is not None:
+                    energy_level = max(0, (int(raw["max_energy"]) - BASE_MAX_ENERGY) // ENERGY_PER_LEVEL)
+                else:
+                    energy_level = 0
+                tap_level = max(0, int(raw.get("tap_level") or 0))
+                regen_level = max(0, int(raw.get("regen_level") or 0))
+                auto_level = max(0, int(raw.get("auto_level") or 0))
+                upgrades_bought = max(
+                    int(raw.get("upgrades_bought") or 0),
+                    tap_level + energy_level + regen_level + auto_level,
+                )
+                mx_e = BASE_MAX_ENERGY + ENERGY_PER_LEVEL * energy_level
+                energy = min(float(mx_e), float(raw.get("energy") if raw.get("energy") is not None else mx_e))
+                created_at = float(raw.get("created_at") or t)
+                last_seen = float(raw.get("last_seen") or t)
+                energy_ts = float(raw.get("energy_ts") or last_seen)
+                passive_ts = float(raw.get("passive_ts") or last_seen)
+                last_tap_ts = float(raw.get("last_tap_ts") or (t - TAP_BUCKET / MAX_TAPS_PER_SEC))
+                active_skin = raw.get("active_skin") if raw.get("active_skin") in SKIN_BY_ID else stage_for_level(level_info(total_earned)["level"])["id"]
+                daily_streak = int(raw.get("daily_streak") or 0)
+                last_daily = raw.get("last_daily")
+                is_premium = 1 if raw.get("is_premium") else 0
+                boost_mult = float(raw.get("boost_mult") or 1.0)
+                boost_until = float(raw.get("boost_until") or 0.0)
+
+                existing = self._get(pid)
+                if existing is None:
+                    self.db.execute(
+                        "INSERT INTO players (id, username, first_name, is_premium, balance, total_earned, taps,"
+                        " energy, energy_ts, tap_level, energy_level, regen_level, auto_level, passive_ts, last_tap_ts,"
+                        " upgrades_bought, referrer_id, active_skin, daily_streak, last_daily, boost_mult, boost_until, created_at, last_seen)"
+                        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (pid, username, first_name, is_premium, balance, total_earned, taps,
+                         energy, energy_ts, tap_level, energy_level, regen_level, auto_level, passive_ts, last_tap_ts,
+                         upgrades_bought, None, active_skin, daily_streak, last_daily, boost_mult, boost_until, created_at, last_seen),
+                    )
+                    p = self._get(pid)
+                    self._sync_evolution(p)
+                    if active_skin in self._owned_skins(pid):
+                        p["active_skin"] = active_skin
+                    self._save(p)
+                    imported += 1
+                else:
+                    # Не затираем более свежий прогресс; обновляем только если импорт богаче
+                    changed = False
+                    if total_earned > existing["total_earned"]:
+                        existing["total_earned"] = total_earned
+                        changed = True
+                    if balance > existing["balance"]:
+                        existing["balance"] = balance
+                        changed = True
+                    if taps > existing["taps"]:
+                        existing["taps"] = taps
+                        changed = True
+                    if energy_level > existing["energy_level"]:
+                        existing["energy_level"] = energy_level
+                        changed = True
+                    if tap_level > existing["tap_level"]:
+                        existing["tap_level"] = tap_level
+                        changed = True
+                    if regen_level > existing["regen_level"]:
+                        existing["regen_level"] = regen_level
+                        changed = True
+                    if auto_level > existing["auto_level"]:
+                        existing["auto_level"] = auto_level
+                        changed = True
+                    if changed:
+                        self._sync_evolution(existing)
+                        self._save(existing)
+                        updated += 1
+                    else:
+                        skipped += 1
+            self.db.commit()
+            total = int(self.db.scalar("SELECT COUNT(*) FROM players", (), 0))
+            return {"imported": imported, "updated": updated, "skipped": skipped, "total": total}

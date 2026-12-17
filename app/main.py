@@ -1,4 +1,4 @@
-"""TaraCoin — веб-сервис: API + фронтенд + (опционально) Telegram-бот через webhook."""
+"""TaraCoin — веб-сервис: API + фронтенд + Telegram-бот через webhook + Stars."""
 from __future__ import annotations
 
 import hashlib
@@ -7,8 +7,11 @@ import json
 import logging
 import os
 import time
+import urllib.error
+import urllib.request
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 from urllib.parse import parse_qsl
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
@@ -23,7 +26,7 @@ logging.basicConfig(level=logging.INFO)
 
 ROOT = Path(__file__).resolve().parent.parent
 STATIC = ROOT / "static"
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 
 
 def env(name: str, default: str = "") -> str:
@@ -40,7 +43,7 @@ def allow_dev_login() -> bool:
         return True
     if val in ("0", "false", "no"):
         return False
-    return not bot_token()  # по умолчанию: без токена — режим разработки
+    return not bot_token()
 
 
 def admin_ids() -> set[int]:
@@ -53,7 +56,6 @@ def admin_ids() -> set[int]:
 
 
 def admin_usernames() -> set[str]:
-    """ADMIN_USERNAMES=GEV229,@other — через запятую, без учёта регистра, @ необязателен."""
     out = set()
     for part in env("ADMIN_USERNAMES").replace(";", ",").split(","):
         part = part.strip().lstrip("@").strip().lower()
@@ -76,9 +78,70 @@ def bot_username() -> str:
     return env("BOT_USERNAME", "Tarakan1231_bot").lstrip("@")
 
 
+# ---------------------------------------------------------------- Telegram Bot API helpers
+def tg_api_call(method: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """Синхронный вызов Telegram Bot API (для getChatMember / createInvoiceLink)."""
+    token = bot_token()
+    if not token:
+        raise G.GameError("Бот не подключён (не задан BOT_TOKEN)", 503)
+    url = f"https://api.telegram.org/bot{token}/{method}"
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        try:
+            err_body = json.loads(e.read().decode("utf-8"))
+            desc = err_body.get("description", str(e))
+        except Exception:
+            desc = str(e)
+        return {"ok": False, "description": desc, "error_code": e.code}
+    except Exception as e:
+        return {"ok": False, "description": str(e)}
+    return body
+
+
+def check_channel_subscription(channel_username: str, user_id: int) -> None:
+    """Проверяет подписку пользователя на канал через getChatMember."""
+    res = tg_api_call("getChatMember", {"chat_id": channel_username, "user_id": int(user_id)})
+    if not res.get("ok"):
+        raise G.GameError(
+            f"Не удалось проверить подписку на {channel_username}. "
+            f"Убедись, что бот @{bot_username()} добавлен в администраторы канала.",
+            400,
+        )
+    member = res.get("result") or {}
+    status = member.get("status", "")
+    if status in ("creator", "administrator", "member"):
+        return
+    if status == "restricted" and member.get("is_member", True):
+        return
+    raise G.GameError("Подписка не найдена! Сначала подпишись на канал, затем нажми «Проверить и забрать».", 400)
+
+
+def create_stars_invoice_link(item: dict, user_id: int) -> tuple[str, str]:
+    """Создаёт ссылку на оплату через Telegram Stars (XTR)."""
+    payload = f"star:{item['id']}:{int(user_id)}:{int(time.time())}"
+    res = tg_api_call(
+        "createInvoiceLink",
+        {
+            "title": item["title"],
+            "description": item["desc"],
+            "payload": payload,
+            "provider_token": "",
+            "currency": "XTR",
+            "prices": [{"label": item["title"], "amount": int(item["stars"])}],
+        },
+    )
+    if not res.get("ok") or not res.get("result"):
+        desc = res.get("description", "ошибка Telegram")
+        raise G.GameError(f"Не удалось создать счёт Telegram Stars: {desc}", 502)
+    return str(res["result"]), payload
+
+
 # ---------------------------------------------------------------- Telegram initData
 def verify_init_data(init_data: str, token: str, max_age: int = 86400) -> dict:
-    """Проверка подписи Telegram WebApp initData (HMAC-SHA256). Возвращает dict user + start_param."""
     pairs = dict(parse_qsl(init_data, keep_blank_values=True))
     received = pairs.pop("hash", None)
     if not received:
@@ -118,7 +181,6 @@ def get_auth(
             raise HTTPException(401, f"Telegram auth failed: {e}")
     if allow_dev_login():
         if x_telegram_init_data and not token:
-            # без токена подпись проверить нельзя — используем данные как есть (только dev)
             pairs = dict(parse_qsl(x_telegram_init_data))
             try:
                 user = json.loads(pairs.get("user", "{}"))
@@ -130,7 +192,6 @@ def get_auth(
         raw = (x_dev_user_id or "1").strip()
         if not raw.isdigit():
             raise HTTPException(400, "bad dev user id")
-        # браузерные (dev) игроки получают отрицательный id, чтобы не пересекаться с Telegram
         return Auth({"id": -int(raw), "first_name": (x_dev_user_name or "Гость")[:32], "username": None})
     raise HTTPException(401, "Открой игру через Telegram")
 
@@ -147,7 +208,6 @@ def get_game() -> G.Game:
 
 
 def reset_game(path: str) -> G.Game:
-    """Для тестов: переключить базу."""
     global _game
     _game = G.Game(path)
     return _game
@@ -167,16 +227,29 @@ async def _start_bot_webhook() -> None:
 
         bot = Bot(token)
         dp = Dispatcher()
-        dp.include_router(build_router(url, on_referral=lambda u, r: get_game().register_referral(u, r),
-                                       stats=lambda: get_game().admin_stats(), admin_ids=admin_ids(),
-                                       admin_usernames=admin_usernames()))
+        dp.include_router(
+            build_router(
+                url,
+                on_referral=lambda u, r: get_game().register_referral(u, r),
+                stats=lambda: get_game().admin_stats(),
+                admin_ids=admin_ids(),
+                admin_usernames=admin_usernames(),
+                on_star_payment=lambda u, item_id, stars, payload, charge_id: get_game().fulfill_star_purchase(
+                    u, item_id, stars, payload, charge_id
+                ),
+            )
+        )
         secret = hashlib.sha256(("wh:" + token).encode()).hexdigest()[:48]
-        await bot.set_webhook(f"{url}/tg/webhook", secret_token=secret, drop_pending_updates=False,
-                              allowed_updates=["message", "callback_query"])
+        await bot.set_webhook(
+            f"{url}/tg/webhook",
+            secret_token=secret,
+            drop_pending_updates=False,
+            allowed_updates=["message", "callback_query", "pre_checkout_query"],
+        )
         await setup_bot(bot, url)
         _tg.update(bot=bot, dp=dp, secret=secret)
         log.info("Webhook бота установлен: %s/tg/webhook", url)
-    except Exception as e:  # не роняем веб-сервис из-за бота
+    except Exception as e:
         log.exception("Не удалось запустить бота: %s", e)
 
 
@@ -214,13 +287,29 @@ class TaskBody(BaseModel):
     task_id: str
 
 
+class SponsorClaimBody(BaseModel):
+    task_id: int
+
+
+class SponsorCreateBody(BaseModel):
+    title: str
+    url: str
+    reward: int = Field(ge=1, le=1_000_000_000)
+    channel_username: str | None = None
+    require_sub: bool = False
+
+
+class StarInvoiceBody(BaseModel):
+    item_id: str
+
+
 class SkinBody(BaseModel):
     skin_id: str
 
 
 class TargetBody(BaseModel):
-    player_id: int | None = None       # ID игрока
-    player: str | None = None          # ID или @username
+    player_id: int | None = None
+    player: str | None = None
 
     def target(self):
         if self.player is not None and str(self.player).strip():
@@ -231,7 +320,7 @@ class TargetBody(BaseModel):
 
 
 class GrantBody(TargetBody):
-    amount: int = Field(ge=-10_000_000_000_000, le=10_000_000_000_000)
+    amount: int
 
 
 class PlayerBody(TargetBody):
@@ -239,30 +328,44 @@ class PlayerBody(TargetBody):
 
 
 class LevelBody(TargetBody):
-    level: int = Field(ge=1, le=50)
+    level: int = Field(ge=1, le=G.MAX_LEVEL)
 
 
-def parse_ref(*values: str | None) -> int | None:
-    for v in values:
+class ImportPlayersBody(BaseModel):
+    players: list[dict[str, Any]]
+
+
+def parse_ref(*vals: str | None) -> int | None:
+    for v in vals:
         if not v:
             continue
-        v = str(v).strip()
-        if v.startswith("ref_"):
-            v = v[4:]
-        if v.lstrip("-").isdigit():
-            return int(v)
+        s = str(v).strip()
+        if s.startswith("ref_"):
+            s = s[4:]
+        if s.lstrip("-").isdigit():
+            return int(s)
     return None
 
 
 @app.get("/api/health")
 def health():
-    return {"ok": True, "service": "taracoin", "version": VERSION, "time": time.time()}
+    g = get_game()
+    return {"ok": True, "service": "taracoin", "version": VERSION, "db": "postgres" if g.is_pg else "sqlite", "time": time.time()}
 
 
 @app.get("/api/config")
 def config():
-    return {"bot_username": bot_username(), "version": VERSION, "levels": [{"level": i + 1, "name": n, "from": t} for i, (t, n) in enumerate(G.LEVELS)],
-            "skins": G.SKINS, "max_level": G.MAX_LEVEL, "currency": G.CURRENCY, "daily_rewards": G.DAILY_REWARDS, "dev_login": allow_dev_login()}
+    return {
+        "bot_username": bot_username(),
+        "version": VERSION,
+        "levels": [{"level": i + 1, "name": n, "from": t} for i, (t, n) in enumerate(G.LEVELS)],
+        "skins": G.SKINS,
+        "stars_shop": G.STARS_SHOP,
+        "max_level": G.MAX_LEVEL,
+        "currency": G.CURRENCY,
+        "daily_rewards": G.DAILY_REWARDS,
+        "dev_login": allow_dev_login(),
+    }
 
 
 @app.post("/api/init")
@@ -294,6 +397,33 @@ def api_tasks(a: Auth = Depends(get_auth)):
 @app.post("/api/tasks/claim")
 def api_task_claim(body: TaskBody, a: Auth = Depends(get_auth)):
     return get_game().claim_task(a.user, body.task_id, a.is_admin)
+
+
+@app.post("/api/sponsor_tasks/claim")
+def api_sponsor_task_claim(body: SponsorClaimBody, a: Auth = Depends(get_auth)):
+    g = get_game()
+    task = g.get_sponsor_task(body.task_id)
+    if not task or not task["active"]:
+        raise G.GameError("Рекламное задание не найдено или отключено", 404)
+    if g.has_claimed_sponsor_task(a.id, body.task_id):
+        raise G.GameError("Награда за это задание уже получена")
+    if task["require_sub"] and task["channel_username"]:
+        check_channel_subscription(task["channel_username"], a.id)
+    return g.claim_sponsor_task(a.user, body.task_id, a.is_admin)
+
+
+@app.get("/api/stars/shop")
+def api_stars_shop(a: Auth = Depends(get_auth)):
+    return {"items": G.STARS_SHOP}
+
+
+@app.post("/api/stars/invoice")
+def api_stars_invoice(body: StarInvoiceBody, a: Auth = Depends(get_auth)):
+    item = G.STARS_SHOP_BY_ID.get(body.item_id)
+    if not item:
+        raise G.GameError("Товар не найден", 404)
+    url, payload = create_stars_invoice_link(item, a.id)
+    return {"invoice_url": url, "payload": payload, "item": item}
 
 
 @app.post("/api/daily/claim")
@@ -355,6 +485,37 @@ def api_admin_set_level(body: LevelBody, _: Auth = Depends(require_admin)):
 @app.get("/api/admin/players")
 def api_admin_players(q: str = "", limit: int = 50, _: Auth = Depends(require_admin)):
     return get_game().admin_players(q, limit)
+
+
+@app.post("/api/admin/import_players")
+def api_admin_import_players(body: ImportPlayersBody, _: Auth = Depends(require_admin)):
+    return get_game().admin_import_players(body.players)
+
+
+@app.get("/api/admin/sponsor_tasks")
+def api_admin_sponsor_tasks(_: Auth = Depends(require_admin)):
+    return {"tasks": get_game().admin_list_sponsor_tasks()}
+
+
+@app.post("/api/admin/sponsor_tasks")
+def api_admin_create_sponsor_task(body: SponsorCreateBody, _: Auth = Depends(require_admin)):
+    return get_game().admin_create_sponsor_task(
+        title=body.title,
+        url=body.url,
+        reward=body.reward,
+        channel_username=body.channel_username,
+        require_sub=body.require_sub,
+    )
+
+
+@app.post("/api/admin/sponsor_tasks/{task_id}/toggle")
+def api_admin_toggle_sponsor_task(task_id: int, _: Auth = Depends(require_admin)):
+    return get_game().admin_toggle_sponsor_task(task_id)
+
+
+@app.delete("/api/admin/sponsor_tasks/{task_id}")
+def api_admin_delete_sponsor_task(task_id: int, _: Auth = Depends(require_admin)):
+    return get_game().admin_delete_sponsor_task(task_id)
 
 
 @app.post("/tg/webhook")

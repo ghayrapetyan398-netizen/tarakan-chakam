@@ -5,14 +5,14 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
   <meta name="theme-color" content="#050805" />
   <title>TaraCoin 🪳</title>
-  <link rel="icon" href="/assets/roach-lvl50.png?v=3" />
+  <link rel="icon" href="/assets/roach-lvl50.png?v=4" />
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
-  <link rel="stylesheet" href="/static/style.css?v=3" />
+  <link rel="stylesheet" href="/static/style.css?v=4" />
 </head>
 <body>
   <div id="splash" class="splash">
     <div class="logo big"><span class="logo-t">TARA</span><span class="logo-c">COIN</span></div>
-    <img src="/assets/roach-lvl50.png?v=3" class="splash-roach" alt="" />
+    <img src="/assets/roach-lvl50.png?v=4" class="splash-roach" alt="" />
     <div class="loader"><div></div></div>
     <p id="splash-msg" class="muted">Загружаем TaraCoin…</p>
   </div>
@@ -27,7 +27,10 @@
         </div>
       </div>
       <div class="logo small"><span class="logo-t">TARA</span><span class="logo-c">COIN</span></div>
-      <button class="icon-btn hidden" id="admin-btn" title="Админ">🛠</button>
+      <div class="topbar-actions">
+        <button class="icon-btn star-btn" id="shop-btn" title="Магазин Stars">⭐</button>
+        <button class="icon-btn hidden" id="admin-btn" title="Админ">🛠</button>
+      </div>
     </header>
 
     <main id="pages">
@@ -40,6 +43,7 @@
             <div class="stat"><small>В час</small><b id="s-hour">0</b></div>
             <div class="stat"><small>Множитель</small><b id="s-mult">x1</b></div>
           </div>
+          <div id="boost-pill" class="boost-pill hidden">🔥 Буст <span id="boost-mult-txt">x2</span> · <span id="boost-timer">00:00</span></div>
           <div class="lvl-bar"><div class="lvl-fill" id="lvl-fill"></div></div>
           <div class="lvl-text"><span id="lvl-name">Личинка I</span><span id="lvl-next">0 / 1 000</span></div>
           <div class="evo-hint" id="evo-hint">🧬 Эволюция на ур. 5</div>
@@ -48,7 +52,7 @@
         <div class="roach-zone" id="roach-zone">
           <div class="roach-glow"></div>
           <div class="roach-ring"></div>
-          <img id="roach" class="roach" src="/assets/roach-lvl1.png?v=3" alt="Таракан" draggable="false" />
+          <img id="roach" class="roach" src="/assets/roach-lvl1.png?v=4" alt="Таракан" draggable="false" />
         </div>
 
         <div class="energy">
@@ -62,7 +66,21 @@
       <section class="page" data-page="boost">
         <h2>⬆️ Улучшения</h2>
         <p class="muted center">Баланс: <b class="gold" id="boost-balance">0</b> TARA</p>
+        <div class="shop-banner">
+          <div>
+            <b>⭐ Магазин Telegram Stars</b>
+            <div class="muted" style="font-size:12px">Полная энергия, бусты x2/x3 и паки TARA</div>
+          </div>
+          <button class="btn gold sm" id="open-shop-btn">Открыть ⭐</button>
+        </div>
         <div id="upgrades" class="list"></div>
+      </section>
+
+      <!-- МАГАЗИН TELEGRAM STARS -->
+      <section class="page" data-page="shop">
+        <h2>⭐ Магазин</h2>
+        <p class="muted center">Мгновенные бусты и награды за <b>Telegram Stars</b></p>
+        <div id="stars-shop" class="list"></div>
       </section>
 
       <!-- ЗАДАНИЯ -->
@@ -73,6 +91,7 @@
           <button class="btn" id="daily-btn">Забрать</button></div>
           <div class="days" id="days"></div>
         </div>
+        <div id="sponsor-tasks" class="list"></div>
         <div id="tasks" class="list"></div>
       </section>
 
@@ -123,6 +142,16 @@
           <div class="muted" id="adm-result"></div>
         </div>
         <div class="card admin-card">
+          <b>📢 Реклама / Задания</b>
+          <input id="adm-sp-title" placeholder="Название (напр. Подпишись на наш канал)" autocomplete="off" />
+          <input id="adm-sp-reward" placeholder="Награда в TARA (напр. 50000)" inputmode="numeric" />
+          <input id="adm-sp-url" placeholder="Ссылка (https://t.me/...)" autocomplete="off" />
+          <input id="adm-sp-channel" placeholder="@username канала (для проверки подписки)" autocomplete="off" />
+          <label class="chk-row"><input type="checkbox" id="adm-sp-sub" /> Проверять подписку через Telegram</label>
+          <button class="btn" id="adm-sp-add">➕ Добавить задание</button>
+          <div id="adm-sponsor-list" class="list" style="margin-top:10px"></div>
+        </div>
+        <div class="card admin-card">
           <b>👥 Игроки</b>
           <div class="row"><input id="adm-q" placeholder="Поиск: ID, @username или имя" autocomplete="off" /><button class="btn ghost" id="adm-search">🔍</button></div>
           <div id="adm-players" class="list"></div>
@@ -142,14 +171,14 @@
 
   <div id="toast" class="toast"></div>
   <div id="modal" class="modal hidden"><div class="modal-box" id="modal-box"></div></div>
-  <script src="/static/app.js?v=3"></script>
+  <script src="/static/app.js?v=4"></script>
   <script>
     // Страховка: если app.js не загрузился, показываем понятную ошибку вместо пустого экрана
     setTimeout(function () {
       if (window.__TC_LOADED) return;
       var m = document.getElementById("splash-msg");
-      if (m) m.textContent = "⚠️ Не удалось загрузить игру. Проверь интернет и открой игру заново.";
-    }, 12000);
+      if (m) m.textContent = "Не удалось загрузить игру. Закрой окно и открой снова.";
+    }, 6000);
   </script>
 </body>
 </html>

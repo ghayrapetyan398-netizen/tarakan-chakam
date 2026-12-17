@@ -8,6 +8,12 @@
   const fmt = (n) => Math.floor(n).toLocaleString("ru-RU");
   const short = (n) => n >= 1e9 ? (n / 1e9).toFixed(1) + "B" : n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e4 ? (n / 1e3).toFixed(1) + "K" : fmt(n);
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const fmtTimer = (sec) => {
+    const s = Math.max(0, Math.floor(sec));
+    const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
+    const pad = (x) => String(x).padStart(2, "0");
+    return h > 0 ? h + ":" + pad(m) + ":" + pad(r) : pad(m) + ":" + pad(r);
+  };
 
   // ---------- Telegram
   if (tg) {
@@ -34,31 +40,36 @@
   }
 
   // ---------- API
-  async function api(path, body) {
+  async function api(path, body, method) {
     const headers = { "Content-Type": "application/json" };
     if (inTelegram) headers["X-Telegram-Init-Data"] = tg.initData;
     else { const d = devUser(); headers["X-Dev-User-Id"] = d.id; headers["X-Dev-User-Name"] = encodeURIComponent(d.name).length === d.name.length ? d.name : "Guest"; }
-    const res = await fetch(path, { method: body === undefined ? "GET" : "POST", headers, body: body === undefined ? undefined : JSON.stringify(body) });
+    const m = method || (body === undefined ? "GET" : "POST");
+    const res = await fetch(path, { method: m, headers, body: body === undefined ? undefined : JSON.stringify(body) });
     let data = {}; try { data = await res.json(); } catch (e) {}
     if (!res.ok) { const err = new Error(data.detail || "Ошибка сервера (" + res.status + ")"); err.status = res.status; throw err; }
     return data;
   }
 
   // ---------- состояние
-  let S = null;            // авторитетное состояние с сервера (player)
+  let S = null;
   let upgrades = [];
-  let pending = 0;         // тапы, ещё не отправленные
-  let inflight = 0;        // тапы в полёте
-  let liveBalance = 0, liveEnergy = 0, lastTick = performance.now();
-  let config = { bot_username: "", skins: [] };
+  let pending = 0;
+  let inflight = 0;
+  let liveBalance = 0, liveEnergy = 0, liveBoostRem = 0, lastTick = performance.now();
+  let config = { bot_username: "", skins: [], stars_shop: [] };
+
+  function activeBoostMult() {
+    return (S && S.boost_mult > 1 && liveBoostRem > 0) ? S.boost_mult : 1;
+  }
 
   function applyState(st) {
     if (!st || !st.player) return;
     const prevLevel = S ? S.level : null;
     S = st.player; upgrades = st.upgrades || upgrades;
-    // поверх серверного состояния накладываем ещё не подтверждённые тапы
+    liveBoostRem = Number(S.boost_remaining || 0);
     const local = pending + inflight;
-    liveBalance = S.balance + Math.floor(local * S.tap_power * S.mult);
+    liveBalance = S.balance + Math.floor(local * S.tap_power * S.mult * activeBoostMult());
     liveEnergy = Math.max(0, S.energy - local * S.tap_power);
     const evolved = (S.evolved || []).filter((s) => s.min_level >= 5);
     render();
@@ -68,12 +79,13 @@
 
   function render() {
     if (!S) return;
+    const bMult = activeBoostMult();
     $("me-name").textContent = S.name;
     $("avatar").textContent = (S.name || "?").trim().charAt(0).toUpperCase() || "🪳";
     $("me-level").textContent = "Ур. " + S.level + " · " + S.level_name;
-    $("s-tap").textContent = "+" + S.earn_per_tap;
+    $("s-tap").textContent = "+" + Math.max(1, Math.floor(S.tap_power * S.mult * bMult));
     $("s-hour").textContent = short(S.passive_per_hour);
-    $("s-mult").textContent = "x" + S.mult;
+    $("s-mult").textContent = bMult > 1 ? "x" + (Math.round(S.mult * bMult * 10) / 10) + " 🔥" : "x" + S.mult;
     $("lvl-name").textContent = "Ур. " + S.level + " " + S.level_name;
     $("lvl-next").textContent = S.next_level_at ? short(S.total_earned) + " / " + short(S.next_level_at) : "MAX";
     $("lvl-fill").style.width = Math.min(100, S.level_progress * 100) + "%";
@@ -95,14 +107,23 @@
     $("energy-text").textContent = Math.floor(liveEnergy) + " / " + S.max_energy;
     $("energy-fill").style.width = Math.min(100, (liveEnergy / S.max_energy) * 100) + "%";
     $("roach-zone").classList.toggle("empty", liveEnergy < S.tap_power);
+    const hasBoost = S.boost_mult > 1 && liveBoostRem > 0;
+    $("boost-pill").classList.toggle("hidden", !hasBoost);
+    if (hasBoost) {
+      $("boost-mult-txt").textContent = "x" + S.boost_mult;
+      $("boost-timer").textContent = fmtTimer(liveBoostRem);
+    }
   }
 
-  // клиентская регенерация энергии и пассивный доход
   function tick() {
     const t = performance.now(); const dt = (t - lastTick) / 1000; lastTick = t;
     if (S) {
       liveEnergy = Math.min(S.max_energy, liveEnergy + S.regen * dt);
       liveBalance += (S.passive_per_hour / 3600) * dt;
+      if (liveBoostRem > 0) {
+        liveBoostRem = Math.max(0, liveBoostRem - dt);
+        if (liveBoostRem === 0) render();
+      }
       renderLive();
     }
     requestAnimationFrame(tick);
@@ -118,7 +139,7 @@
     }
     pending++;
     liveEnergy -= S.tap_power;
-    const gain = Math.floor(S.tap_power * S.mult) || 1;
+    const gain = Math.floor(S.tap_power * S.mult * activeBoostMult()) || 1;
     liveBalance += gain;
     haptic("light");
     const pop = document.createElement("div");
@@ -162,6 +183,7 @@
     $("pages").scrollTop = 0;
     haptic("soft");
     if (page === "boost") renderUpgrades();
+    if (page === "shop") loadShop();
     if (page === "tasks") loadTasks();
     if (page === "collection") loadSkins();
     if (page === "top") loadTop();
@@ -171,6 +193,8 @@
   }
   document.querySelectorAll(".tab").forEach((b) => b.addEventListener("click", () => go(b.dataset.go)));
   $("admin-btn").addEventListener("click", () => go("admin"));
+  $("shop-btn").addEventListener("click", () => go("shop"));
+  $("open-shop-btn").addEventListener("click", () => go("shop"));
   $("daily-pill").addEventListener("click", () => go("tasks"));
   if (tg && tg.BackButton) tg.BackButton.onClick(() => go("tap"));
 
@@ -194,7 +218,50 @@
     }));
   }
 
+  // ---------- магазин Telegram Stars
+  async function loadShop() {
+    try {
+      const items = (config.stars_shop && config.stars_shop.length) ? config.stars_shop : (await api("/api/stars/shop")).items;
+      $("stars-shop").innerHTML = items.map((it) =>
+        '<div class="item shop-card"><div class="ico">' + it.emoji + '</div><div class="body"><div class="title">' + esc(it.title) +
+        '</div><div class="sub">' + esc(it.desc) + '</div></div>' +
+        '<button class="btn gold" data-star-buy="' + esc(it.id) + '">⭐ ' + it.stars + '</button></div>'
+      ).join("");
+      $("stars-shop").querySelectorAll("[data-star-buy]").forEach((b) => b.addEventListener("click", async () => {
+        b.disabled = true;
+        try {
+          const res = await api("/api/stars/invoice", { item_id: b.dataset.starBuy });
+          if (tg && tg.openInvoice) {
+            tg.openInvoice(res.invoice_url, async (status) => {
+              b.disabled = false;
+              if (status === "paid") {
+                haptic("ok");
+                toast("⭐ Оплата прошла! Начисляем награду...");
+                setTimeout(async () => {
+                  try { applyState(await api("/api/state")); } catch (e) {}
+                }, 1200);
+              } else if (status === "failed") {
+                haptic("error"); toast("Оплата не прошла", true);
+              }
+            });
+          } else {
+            window.open(res.invoice_url, "_blank");
+            b.disabled = false;
+          }
+        } catch (e) {
+          haptic("error"); toast(e.message, true); b.disabled = false;
+        }
+      }));
+    } catch (e) { toast(e.message, true); }
+  }
+
   // ---------- задания
+  function openLink(url) {
+    if (tg && tg.openTelegramLink && url.startsWith("https://t.me/")) tg.openTelegramLink(url);
+    else if (tg && tg.openLink) tg.openLink(url);
+    else window.open(url, "_blank");
+  }
+
   async function loadTasks() {
     try {
       const d = await api("/api/tasks");
@@ -206,6 +273,28 @@
         const next = daily.available && day === Math.min(daily.next_day, 7);
         return '<div class="day' + (done ? " done" : "") + (next ? " next" : "") + '">День ' + day + "<b>" + short(r) + "</b></div>";
       }).join("");
+
+      const sp = d.sponsor_tasks || [];
+      $("sponsor-tasks").innerHTML = sp.map((t) => {
+        const btn = t.claimed
+          ? '<span class="badge">✔ Готово</span>'
+          : '<button class="btn" data-sp-id="' + t.id + '" data-sp-url="' + esc(t.url) + '" data-sp-sub="' + (t.require_sub ? "1" : "0") + '">Перейти</button>';
+        return '<div class="item sponsor-item"><div class="ico">📢</div><div class="body"><div class="title">' + esc(t.title) +
+          '<span class="sponsor-tag">Партнёр</span></div><div class="sub">+' + fmt(t.reward) + " TARA" +
+          (t.require_sub ? " · проверка подписки" : "") + "</div></div>" + btn + "</div>";
+      }).join("");
+      $("sponsor-tasks").querySelectorAll("[data-sp-id]").forEach((b) => b.addEventListener("click", async () => {
+        if (!b.dataset.opened) {
+          b.dataset.opened = "1";
+          openLink(b.dataset.spUrl);
+          b.textContent = b.dataset.spSub === "1" ? "Проверить" : "Забрать";
+          return;
+        }
+        b.disabled = true;
+        const st = await action(() => api("/api/sponsor_tasks/claim", { task_id: Number(b.dataset.spId) }), (r) => "🎉 +" + fmt(r.reward) + " TARA");
+        if (st) loadTasks(); else b.disabled = false;
+      }));
+
       $("tasks").innerHTML = d.tasks.map((t) => {
         const pct = Math.min(100, (t.progress / t.goal) * 100);
         const btn = t.claimed ? '<span class="badge">✔ Готово</span>'
@@ -217,7 +306,7 @@
       $("tasks").querySelectorAll("[data-task]").forEach((b) => b.addEventListener("click", async () => {
         if (b.dataset.link && !b.dataset.opened) {
           b.dataset.opened = "1";
-          if (tg && tg.openTelegramLink && b.dataset.link.startsWith("https://t.me/")) tg.openTelegramLink(b.dataset.link); else window.open(b.dataset.link, "_blank");
+          openLink(b.dataset.link);
           b.textContent = "Забрать"; return;
         }
         b.disabled = true;
@@ -296,11 +385,52 @@
     if (S) $("adm-me").textContent = "Твой ID: " + S.id + (S.username ? " · @" + S.username : "");
     try {
       const s = await api("/api/admin/stats");
-      const names = { players: "Игроков", active_24h: "Активных 24ч", new_24h: "Новых 24ч", total_taps: "Всего тапов", total_earned: "Всего TARA", total_balance: "TARA на балансах", referrals: "Рефералов", skins_unlocked: "Эволюций" };
+      const names = {
+        players: "Игроков", active_24h: "Активных 24ч", new_24h: "Новых 24ч",
+        total_taps: "Всего тапов", total_earned: "Всего TARA", total_balance: "TARA на балансах",
+        referrals: "Рефералов", skins_unlocked: "Эволюций",
+        stars_earned: "⭐ Звёзд", star_purchases: "Покупок ⭐", sponsor_tasks: "Рекл. заданий",
+      };
       $("admin-stats").innerHTML = Object.keys(s).map((k) => '<div class="stat"><small>' + (names[k] || k) + "</small><b>" + short(s[k]) + "</b></div>").join("");
     } catch (e) { toast(e.message, true); }
+    loadSponsorAdmin();
     loadPlayers();
   }
+  async function loadSponsorAdmin() {
+    try {
+      const d = await api("/api/admin/sponsor_tasks");
+      $("adm-sponsor-list").innerHTML = (d.tasks || []).map((t) =>
+        '<div class="item"><div class="body"><div class="title">' + esc(t.title) +
+        (t.active ? "" : ' <span class="badge">выкл</span>') +
+        '</div><div class="sub">+' + short(t.reward) + " TARA · вып. " + t.claims +
+        (t.require_sub ? " · " + esc(t.channel_username || "") : "") +
+        '</div></div><div class="adm-sp-actions">' +
+        '<button class="btn ghost sm" data-sp-toggle="' + t.id + '">' + (t.active ? "⏸" : "▶") + "</button>" +
+        '<button class="btn danger sm" data-sp-del="' + t.id + '">🗑</button></div></div>'
+      ).join("") || '<p class="muted center" style="font-size:13px">Рекламных заданий пока нет</p>';
+      $("adm-sponsor-list").querySelectorAll("[data-sp-toggle]").forEach((b) => b.addEventListener("click", async () => {
+        try { await api("/api/admin/sponsor_tasks/" + b.dataset.spToggle + "/toggle", {}); toast("✅ Статус обновлён"); loadSponsorAdmin(); }
+        catch (e) { toast(e.message, true); }
+      }));
+      $("adm-sponsor-list").querySelectorAll("[data-sp-del]").forEach((b) => b.addEventListener("click", async () => {
+        try { await api("/api/admin/sponsor_tasks/" + b.dataset.spDel, undefined, "DELETE"); toast("🗑 Удалено"); loadSponsorAdmin(); }
+        catch (e) { toast(e.message, true); }
+      }));
+    } catch (e) { toast(e.message, true); }
+  }
+  $("adm-sp-add").addEventListener("click", async () => {
+    try {
+      await api("/api/admin/sponsor_tasks", {
+        title: $("adm-sp-title").value.trim(),
+        reward: Number($("adm-sp-reward").value) || 0,
+        url: $("adm-sp-url").value.trim(),
+        channel_username: $("adm-sp-channel").value.trim() || null,
+        require_sub: $("adm-sp-sub").checked,
+      });
+      $("adm-sp-title").value = ""; $("adm-sp-reward").value = ""; $("adm-sp-url").value = ""; $("adm-sp-channel").value = ""; $("adm-sp-sub").checked = false;
+      toast("📢 Задание добавлено!"); haptic("ok"); loadSponsorAdmin();
+    } catch (e) { haptic("error"); toast(e.message, true); }
+  });
   async function loadPlayers() {
     try {
       const d = await api("/api/admin/players?limit=50&q=" + encodeURIComponent($("adm-q").value.trim()));
@@ -328,17 +458,17 @@
     const t = $("toast"); t.textContent = msg; t.classList.toggle("err", !!err); t.classList.add("show");
     clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove("show"), 2200);
   }
-  function modal(html, cls) {
-    $("modal-box").className = "modal-box" + (cls ? " " + cls : "");
-    $("modal-box").innerHTML = html; $("modal").classList.remove("hidden");
+  function modal(html) {
+    $("modal-box").innerHTML = html;
+    $("modal").classList.remove("hidden");
     $("modal-box").querySelectorAll("[data-close]").forEach((b) => b.addEventListener("click", () => $("modal").classList.add("hidden")));
   }
   $("modal").addEventListener("click", (e) => { if (e.target.id === "modal") $("modal").classList.add("hidden"); });
   function evolveUp(s) {
     haptic("ok");
-    const z = $("roach-zone"); z.classList.remove("evolve"); void z.offsetWidth; z.classList.add("evolve");
-    modal('<img src="' + s.image + '" alt=""/><b>🧬 ЭВОЛЮЦИЯ! Ур. ' + s.min_level + '</b><div class="big">' + esc(s.name) + '</div><p class="muted">' + esc(s.desc) +
-      '<br/>Доход за тап теперь <b class="gold">x' + s.mult + '</b></p><button class="btn gold" data-close>Круто!</button>', "evo");
+    modal('<div class="evo-pop"><div class="evo-badge">🧬 ЭВОЛЮЦИЯ!</div><img class="evo-img" src="' + s.image + '" alt=""/><div class="big">' + esc(s.name) +
+      '</div><div class="rar r-' + s.rarity + '">' + s.rarity + ' · множитель x' + s.mult + '</div><p class="muted">' + esc(s.desc) +
+      '</p><button class="btn" data-close>Круто!</button></div>');
   }
   function levelUp() {
     haptic("ok");

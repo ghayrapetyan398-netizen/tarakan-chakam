@@ -359,9 +359,175 @@ def test_index_html_is_well_formed(client):
     assert "<\\/" not in html
     assert html.count("<script") == html.count("<" + "/script>")
     srcs = re.findall(r'(?:src|href)="(/[^"]+)"', html)
-    assert "/static/app.js?v=3" in srcs and "/static/style.css?v=3" in srcs
-    assert "<title>TaraCoin" in html and "roach-lvl1.png?v=3" in html
+    assert "/static/app.js?v=4" in srcs and "/static/style.css?v=4" in srcs
+    assert "<title>TaraCoin" in html and "roach-lvl1.png?v=4" in html
     for s in set(srcs):
         assert client.get(s).status_code == 200, s
     assert 'id="splash"' in html and 'id="app"' in html
     assert client.head("/").status_code == 200
+
+
+def test_postgres_url_and_sql_helpers(monkeypatch):
+    assert G.is_postgres_url("postgres://u:p@host/db") is True
+    assert G.is_postgres_url("postgresql://u:p@host/db") is True
+    assert G.is_postgres_url("sqlite:///./data/tarakan.db") is False
+    assert G.normalize_postgres_url("postgres://u:p@host/db") == "postgresql://u:p@host/db"
+    assert G.translate_sql("SELECT * FROM players WHERE id=? AND username=?", True) == "SELECT * FROM players WHERE id=%s AND username=%s"
+    assert G.translate_sql("SELECT * FROM players WHERE id=?", False) == "SELECT * FROM players WHERE id=?"
+    monkeypatch.setenv("DATABASE_URL", "postgres://user:pass@dpg-x/taracoin_db")
+    assert G.db_path_from_env() == "postgresql://user:pass@dpg-x/taracoin_db"
+
+
+def test_admin_import_players_idempotent(client):
+    sample = [
+        {
+            "id": 6623395566,
+            "name": "Gev",
+            "username": "GEV229",
+            "balance": 9994106450948,
+            "total_earned": 10000905867102,
+            "level": 50,
+            "energy": 7500.0,
+            "max_energy": 8000,
+            "taps": 454,
+            "active_skin": "lvl50",
+            "last_seen": 1797539532.77,
+            "created_at": 1797537347.90,
+        },
+        {
+            "id": 1365601507,
+            "name": "Grish",
+            "username": "Grish20088",
+            "balance": 179,
+            "total_earned": 2011,
+            "level": 2,
+            "energy": 2.19,
+            "max_energy": 750,
+            "taps": 345,
+            "active_skin": "lvl1",
+            "last_seen": 1797539485.78,
+            "created_at": 1797539321.80,
+        },
+    ]
+    # Non-admin blocked
+    assert client.post("/api/admin/import_players", json={"players": sample}, headers=H(1)).status_code == 403
+
+    r1 = client.post("/api/admin/import_players", json={"players": sample}, headers=H(999))
+    assert r1.status_code == 200
+    assert r1.json()["imported"] == 2 and r1.json()["total"] == 2
+
+    # Re-importing identical backup is idempotent (skipped, no duplicates)
+    r2 = client.post("/api/admin/import_players", json={"players": sample}, headers=H(999))
+    assert r2.status_code == 200
+    assert r2.json()["imported"] == 0 and r2.json()["skipped"] == 2 and r2.json()["total"] == 2
+
+    # Verify fields intact
+    pls = client.get("/api/admin/players?limit=100", headers=H(999)).json()["players"]
+    by_id = {p["id"]: p for p in pls}
+    assert by_id[6623395566]["balance"] == 9994106450948
+    assert by_id[6623395566]["level"] == 50
+    assert by_id[6623395566]["max_energy"] == 8000
+    assert by_id[1365601507]["taps"] == 345
+    assert by_id[1365601507]["max_energy"] == 750
+
+
+def test_sponsor_tasks_crud_and_sub_check(client, monkeypatch):
+    init(client, 42)
+    # Create sponsor task without sub check
+    r = client.post(
+        "/api/admin/sponsor_tasks",
+        json={"title": "Зайди к партнёру", "url": "https://t.me/partner_chan", "reward": 15000, "require_sub": False},
+        headers=H(999),
+    )
+    assert r.status_code == 200
+    tid1 = r.json()["id"]
+
+    # Create sponsor task WITH sub check
+    r2 = client.post(
+        "/api/admin/sponsor_tasks",
+        json={"title": "Подпишись на канал", "url": "https://t.me/taracoin_news", "channel_username": "taracoin_news", "reward": 50000, "require_sub": True},
+        headers=H(999),
+    )
+    assert r2.status_code == 200
+    tid2 = r2.json()["id"]
+    assert r2.json()["channel_username"] == "@taracoin_news"
+
+    # Visible in player tasks
+    tasks_resp = client.get("/api/tasks", headers=H(42)).json()
+    assert len(tasks_resp["sponsor_tasks"]) == 2
+
+    # Claim non-sub task
+    c1 = client.post("/api/sponsor_tasks/claim", json={"task_id": tid1}, headers=H(42))
+    assert c1.status_code == 200 and c1.json()["reward"] == 15000
+    # Double claim rejected
+    assert client.post("/api/sponsor_tasks/claim", json={"task_id": tid1}, headers=H(42)).status_code == 400
+
+    # Mock getChatMember: not subscribed
+    monkeypatch.setattr(M, "tg_api_call", lambda method, payload: {"ok": True, "result": {"status": "left"}})
+    c2_fail = client.post("/api/sponsor_tasks/claim", json={"task_id": tid2}, headers=H(42))
+    assert c2_fail.status_code == 400 and "Подписка" in c2_fail.json()["detail"]
+
+    # Mock getChatMember: bot not admin error
+    monkeypatch.setattr(M, "tg_api_call", lambda method, payload: {"ok": False, "description": "Bad Request: chat not found"})
+    c2_err = client.post("/api/sponsor_tasks/claim", json={"task_id": tid2}, headers=H(42))
+    assert c2_err.status_code == 400 and "администраторы" in c2_err.json()["detail"]
+
+    # Mock getChatMember: member -> succeeds!
+    monkeypatch.setattr(M, "tg_api_call", lambda method, payload: {"ok": True, "result": {"status": "member"}})
+    c2_ok = client.post("/api/sponsor_tasks/claim", json={"task_id": tid2}, headers=H(42))
+    assert c2_ok.status_code == 200 and c2_ok.json()["reward"] == 50000
+
+    # Toggle & Delete
+    tog = client.post(f"/api/admin/sponsor_tasks/{tid1}/toggle", headers=H(999))
+    assert tog.status_code == 200 and tog.json()["active"] is False
+    dele = client.delete(f"/api/admin/sponsor_tasks/{tid1}", headers=H(999))
+    assert dele.status_code == 200
+
+
+def test_stars_shop_invoice_fulfillment_and_tap_boost(client, clock, monkeypatch):
+    init(client, 77)
+    shop = client.get("/api/stars/shop", headers=H(77)).json()
+    assert len(shop["items"]) == 4
+
+    # Mock createInvoiceLink
+    monkeypatch.setattr(M, "tg_api_call", lambda method, payload: {"ok": True, "result": "https://t.me/$invoice_test"})
+    inv = client.post("/api/stars/invoice", json={"item_id": "boost_x2_30m"}, headers=H(77))
+    assert inv.status_code == 200 and inv.json()["invoice_url"] == "https://t.me/$invoice_test"
+
+    # Drain energy first, then fulfill energy_full
+    client.post("/api/tap", json={"count": 100}, headers=H(77))
+    g = M.get_game()
+    user_dict = {"id": -77, "first_name": "Tester", "username": None}
+    res_e = g.fulfill_star_purchase(user_dict, "energy_full", 10, "star:energy_full:-77:1", "chg_1")
+    assert res_e["already_fulfilled"] is False
+    assert res_e["state"]["player"]["energy"] == 500
+
+    # Duplicate charge_id is idempotent
+    res_dup = g.fulfill_star_purchase(user_dict, "energy_full", 10, "star:energy_full:-77:1", "chg_1")
+    assert res_dup["already_fulfilled"] is True
+
+    # Fulfill boost_x2_30m -> taps earn 2x
+    res_b = g.fulfill_star_purchase(user_dict, "boost_x2_30m", 25, "star:boost_x2_30m:-77:2", "chg_2")
+    assert res_b["state"]["player"]["boost_mult"] == 2.0
+    assert res_b["state"]["player"]["boost_remaining"] == 1800
+    clock.t += 10
+    t_boosted = client.post("/api/tap", json={"count": 10}, headers=H(77)).json()
+    assert t_boosted["accepted"] == 10 and t_boosted["earned"] == 20  # 10 * 1 * 1.0 * 2.0
+
+    # After 31 minutes, boost expires
+    clock.t += 1900
+    t_after = client.post("/api/tap", json={"count": 10}, headers=H(77)).json()
+    assert t_after["player"]["boost_mult"] == 1.0 and t_after["earned"] == 10
+
+    # Fulfill pack_250k and mega_x3_2h
+    res_p = g.fulfill_star_purchase(user_dict, "pack_250k", 50, "star:pack_250k:-77:3", "chg_3")
+    bal_after_p = res_p["state"]["player"]["balance"]
+    assert bal_after_p >= 250_000
+    res_m = g.fulfill_star_purchase(user_dict, "mega_x3_2h", 150, "star:mega_x3_2h:-77:4", "chg_4")
+    assert res_m["state"]["player"]["balance"] == bal_after_p + 1_000_000
+    assert res_m["state"]["player"]["boost_mult"] == 3.0
+
+    # Admin stats reflect Stars earned
+    st = client.get("/api/admin/stats", headers=H(999)).json()
+    assert st["stars_earned"] == 10 + 25 + 50 + 150
+    assert st["star_purchases"] == 4

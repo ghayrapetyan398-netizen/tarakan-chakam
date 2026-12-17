@@ -1,9 +1,18 @@
-# Render Blueprint: Dashboard → New → Blueprint → выбрать этот репозиторий
+# Render Blueprint: TaraCoin + Managed PostgreSQL (free tier)
+databases:
+  - name: taracoin-db
+    databaseName: taracoin_db
+    user: taracoin_db_user
+    plan: free
+    region: frankfurt
+    postgresMajorVersion: "16"
+
 services:
   - type: web
     name: tarakan-chakam
     runtime: python
     plan: free
+    region: frankfurt
     buildCommand: pip install -r requirements.txt
     startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT --proxy-headers --forwarded-allow-ips='*'
     healthCheckPath: /api/health
@@ -11,16 +20,16 @@ services:
       - key: PYTHON_VERSION
         value: 3.12.7
       - key: BOT_TOKEN
-        sync: false          # вставить токен бота в Render (не в код!)
+        sync: false
       - key: WEBAPP_URL
-        sync: false          # https://tarakan-chakam.onrender.com (адрес сервиса)
+        sync: false
       - key: BOT_USERNAME
         value: Tarakan1231_bot
       - key: BOT_MODE
         value: webhook
-      - key: ADMIN_IDS
-        sync: false          # твой Telegram ID (можно несколько через запятую)
       - key: ADMIN_USERNAMES
-        sync: false          # Telegram username админов через запятую, напр. GEV229
+        sync: false
       - key: DATABASE_URL
-        value: sqlite:///./data/tarakan.db
+        fromDatabase:
+          name: taracoin-db
+          property: connectionString
