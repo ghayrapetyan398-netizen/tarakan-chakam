@@ -1,0 +1,15 @@
+name: Keep TaraCoin Alive
+
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping TaraCoin health endpoint
+        run: |
+          curl -fsS -m 45 https://tarakan-chakam.onrender.com/api/health
+          echo ""
