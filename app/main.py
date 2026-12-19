@@ -483,8 +483,14 @@ def api_admin_set_level(body: LevelBody, _: Auth = Depends(require_admin)):
 
 
 @app.get("/api/admin/players")
-def api_admin_players(q: str = "", limit: int = 50, _: Auth = Depends(require_admin)):
-    return get_game().admin_players(q, limit)
+def api_admin_players(
+    q: str = "",
+    limit: int = 100,
+    offset: int = 0,
+    sort: str = "newest",
+    _: Auth = Depends(require_admin),
+):
+    return get_game().admin_players(q, limit, offset, sort)
 
 
 @app.post("/api/admin/import_players")

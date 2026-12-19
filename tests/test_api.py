@@ -359,7 +359,7 @@ def test_index_html_is_well_formed(client):
     assert "<\\/" not in html
     assert html.count("<script") == html.count("<" + "/script>")
     srcs = re.findall(r'(?:src|href)="(/[^"]+)"', html)
-    assert "/static/app.js?v=4" in srcs and "/static/style.css?v=4" in srcs
+    assert "/static/app.js?v=5" in srcs and "/static/style.css?v=5" in srcs
     assert "<title>TaraCoin" in html and "roach-lvl1.png?v=4" in html
     for s in set(srcs):
         assert client.get(s).status_code == 200, s
@@ -531,3 +531,86 @@ def test_stars_shop_invoice_fulfillment_and_tap_boost(client, clock, monkeypatch
     st = client.get("/api/admin/stats", headers=H(999)).json()
     assert st["stars_earned"] == 10 + 25 + 50 + 150
     assert st["star_purchases"] == 4
+
+
+def test_admin_players_sort_pagination_and_search(client, clock, monkeypatch):
+    fake = "123456:TEST-not-a-real-token"
+    monkeypatch.setenv("BOT_TOKEN", fake)
+    monkeypatch.setenv("ADMIN_USERNAMES", "GEV229")
+    adm = {"X-Telegram-Init-Data": _signed_init_data(fake, {"id": 7000, "first_name": "Gev", "username": "GEV229"})}
+    assert client.post("/api/init", json={}, headers=adm).status_code == 200
+    users = [
+        {"id": 7001, "first_name": "Арам", "username": "aram_tc"},
+        {"id": 7002, "first_name": "Белла"},
+        {"id": 7003, "first_name": "Ваге", "username": "Vage_Top"},
+        {"id": 7004, "first_name": "Дина", "username": "dina"},
+    ]
+    hs = []
+    for u in users:
+        h = {"X-Telegram-Init-Data": _signed_init_data(fake, u)}
+        hs.append(h)
+        assert client.post("/api/init", json={}, headers=h).status_code == 200
+        clock.t += 60
+    # активность: 7002 тапает последним, 7003 зарабатывает больше всех
+    client.post("/api/admin/grant", json={"player": "7003", "amount": 50_000}, headers=adm)
+    client.post("/api/admin/grant", json={"player": "7001", "amount": 5_000}, headers=adm)
+    clock.t += 60
+    client.post("/api/tap", json={"count": 3}, headers=hs[1])
+
+    assert client.get("/api/admin/players", headers=hs[0]).status_code == 403
+
+    d = client.get("/api/admin/players?sort=newest", headers=adm).json()
+    assert d["sort"] == "newest" and d["total"] == 5 and d["total_players"] == 5
+    assert d["offset"] == 0 and d["limit"] == 100 and d["has_more"] is False
+    assert [p["id"] for p in d["players"]] == [7004, 7003, 7002, 7001, 7000]
+    assert d["with_username"] == 4
+    p1 = next(p for p in d["players"] if p["id"] == 7001)
+    assert p1["username"] == "aram_tc" and p1["first_name"] == "Арам"
+    assert p1["created_at"] and p1["last_seen"] and "level" in p1 and "referrals" in p1
+    assert next(p for p in d["players"] if p["id"] == 7002)["username"] is None
+
+    # по умолчанию — новые сверху
+    assert [p["id"] for p in client.get("/api/admin/players", headers=adm).json()["players"]][0] == 7004
+
+    act = [p["id"] for p in client.get("/api/admin/players?sort=active", headers=adm).json()["players"]]
+    assert act[0] == 7002
+    top = [p["id"] for p in client.get("/api/admin/players?sort=top", headers=adm).json()["players"]]
+    assert top[:2] == [7003, 7001]
+    # неизвестная сортировка -> newest
+    assert client.get("/api/admin/players?sort=zzz", headers=adm).json()["sort"] == "newest"
+
+    # пагинация
+    pg1 = client.get("/api/admin/players?sort=newest&limit=2&offset=0", headers=adm).json()
+    assert [p["id"] for p in pg1["players"]] == [7004, 7003] and pg1["has_more"] is True and pg1["limit"] == 2
+    pg2 = client.get("/api/admin/players?sort=newest&limit=2&offset=2", headers=adm).json()
+    assert [p["id"] for p in pg2["players"]] == [7002, 7001] and pg2["has_more"] is True and pg2["offset"] == 2
+    pg3 = client.get("/api/admin/players?sort=newest&limit=2&offset=4", headers=adm).json()
+    assert [p["id"] for p in pg3["players"]] == [7000] and pg3["has_more"] is False
+    big = client.get("/api/admin/players?limit=5000&offset=-3", headers=adm).json()
+    assert big["limit"] == 1000 and big["offset"] == 0
+
+    # поиск по @username (с @ и без, без учёта регистра), имени и ID
+    for q in ("vage", "@vage", "@VAGE_TOP", "vage_top"):
+        assert [p["id"] for p in client.get("/api/admin/players", params={"q": q}, headers=adm).json()["players"]] == [7003], q
+    assert [p["id"] for p in client.get("/api/admin/players", params={"q": "Белла"}, headers=adm).json()["players"]] == [7002]
+    assert [p["id"] for p in client.get("/api/admin/players", params={"q": "7004"}, headers=adm).json()["players"]] == [7004]
+    sq = client.get("/api/admin/players", params={"q": "va"}, headers=adm).json()
+    assert sq["total"] == 1 and {p["id"] for p in sq["players"]} == {7003}
+    sqp = client.get("/api/admin/players", params={"q": "@VA", "limit": 1}, headers=adm).json()
+    assert sqp["total"] == 1 and len(sqp["players"]) == 1 and sqp["has_more"] is False
+
+
+def test_profile_username_refresh(client, monkeypatch):
+    fake = "123456:TEST-not-a-real-token"
+    monkeypatch.setenv("BOT_TOKEN", fake)
+    monkeypatch.setenv("ADMIN_USERNAMES", "GEV229")
+    adm = {"X-Telegram-Init-Data": _signed_init_data(fake, {"id": 8000, "first_name": "Gev", "username": "GEV229"})}
+    h1 = {"X-Telegram-Init-Data": _signed_init_data(fake, {"id": 8001, "first_name": "Без"})}
+    client.post("/api/init", json={}, headers=adm)
+    client.post("/api/init", json={}, headers=h1)
+    assert client.get("/api/admin/players?q=8001", headers=adm).json()["players"][0]["username"] is None
+    # позже у игрока появился @username и новое имя
+    h2 = {"X-Telegram-Init-Data": _signed_init_data(fake, {"id": 8001, "first_name": "Новое", "username": "fresh_name"})}
+    assert client.get("/api/state", headers=h2).status_code == 200
+    row = client.get("/api/admin/players?q=@fresh_name", headers=adm).json()["players"][0]
+    assert row["id"] == 8001 and row["username"] == "fresh_name" and row["first_name"] == "Новое"

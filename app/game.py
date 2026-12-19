@@ -576,11 +576,25 @@ class Game:
         if is_new:
             p = self._create(user, t, referrer_id)
         else:
-            if user.get("first_name") and user.get("first_name") != p["first_name"]:
-                p["first_name"] = user["first_name"]
-            if user.get("username") is not None and user.get("username") != p["username"]:
-                p["username"] = user["username"]
+            self._refresh_profile(p, user)
         return p, is_new
+
+    def _refresh_profile(self, p: dict, user: dict) -> None:
+        """Обновляет @username / имя, если они изменились или появились."""
+        changed = False
+        if user.get("first_name") and user.get("first_name") != p["first_name"]:
+            p["first_name"] = user["first_name"]
+            changed = True
+        uname = user.get("username")
+        if uname is not None and uname != p["username"]:
+            p["username"] = uname or None
+            changed = True
+        elif "username" in user and uname is None and p["username"]:
+            # Telegram прислал профиль без username — пользователь убрал @username
+            p["username"] = None
+            changed = True
+        if changed:
+            self.db.execute("UPDATE players SET username=?, first_name=? WHERE id=?", (p["username"], p["first_name"], p["id"]))
 
     def _refs(self, pid: int) -> int:
         return int(self.db.scalar("SELECT COUNT(*) FROM players WHERE referrer_id=?", (pid,), 0))
@@ -1058,7 +1072,10 @@ class Game:
 
     def register_referral(self, user: dict, referrer_id: int) -> bool:
         with self.lock:
-            if self._get(int(user["id"])):
+            existing = self._get(int(user["id"]))
+            if existing:
+                self._refresh_profile(existing, user)
+                self.db.commit()
                 return False
             p = self._create(user, now(), referrer_id)
             self.db.commit()
@@ -1148,19 +1165,67 @@ class Game:
             self.db.commit()
             return self._admin_row(p)
 
-    def admin_players(self, query: str = "", limit: int = 50) -> dict:
+    ADMIN_SORTS = {
+        "newest": "created_at DESC, id DESC",
+        "active": "last_seen DESC, id DESC",
+        "top": "total_earned DESC, balance DESC, id ASC",
+    }
+
+    def admin_players(self, query: str = "", limit: int = 100, offset: int = 0, sort: str = "newest") -> dict:
+        """Список игроков для админки: сортировка, пагинация и поиск по @username/имени/ID."""
         with self.lock:
-            limit = max(1, min(int(limit), 1000))
-            q = (query or "").strip().lstrip("@").lower()
+            try:
+                limit = int(limit)
+            except (TypeError, ValueError):
+                limit = 100
+            try:
+                offset = int(offset)
+            except (TypeError, ValueError):
+                offset = 0
+            limit = max(1, min(limit, 1000))
+            offset = max(0, offset)
+            sort = (sort or "newest").strip().lower()
+            if sort not in self.ADMIN_SORTS:
+                sort = "newest"
+            order = self.ADMIN_SORTS[sort]
+            raw = (query or "").strip().lstrip("@").strip()
+            q = raw.lower()
+            where, params = "", []
             if q:
-                like = f"%{q}%"
-                rows = self.db.fetchall(
-                    "SELECT * FROM players WHERE CAST(id AS TEXT)=? OR lower(COALESCE(username,'')) LIKE ? OR lower(COALESCE(first_name,'')) LIKE ?"
-                    " ORDER BY last_seen DESC LIMIT ?", (q, like, like, limit))
-            else:
-                rows = self.db.fetchall("SELECT * FROM players ORDER BY last_seen DESC LIMIT ?", (limit,))
+                like, raw_like = f"%{q}%", f"%{raw}%"
+                # lower() в SQLite не трогает кириллицу, поэтому дополнительно сравниваем исходный регистр
+                where = (" WHERE CAST(id AS TEXT)=? OR lower(COALESCE(username,'')) LIKE ?"
+                         " OR lower(COALESCE(first_name,'')) LIKE ? OR COALESCE(username,'') LIKE ?"
+                         " OR COALESCE(first_name,'') LIKE ?")
+                params = [q, like, like, raw_like, raw_like]
+            matched = int(self.db.scalar("SELECT COUNT(*) FROM players" + where, tuple(params), 0))
+            rows = self.db.fetchall(
+                "SELECT * FROM players" + where + f" ORDER BY {order} LIMIT ? OFFSET ?",
+                tuple(params) + (limit, offset),
+            )
+            refs = {int(r["referrer_id"]): int(r["c"]) for r in self.db.fetchall(
+                "SELECT referrer_id, COUNT(*) AS c FROM players WHERE referrer_id IS NOT NULL GROUP BY referrer_id")}
             total = int(self.db.scalar("SELECT COUNT(*) FROM players", (), 0))
-            return {"players": [self._admin_row(r) for r in rows], "total": total}
+            with_username = int(self.db.scalar(
+                "SELECT COUNT(*) FROM players WHERE username IS NOT NULL AND username != ''", (), 0))
+            players = []
+            for r in rows:
+                row = self._admin_row(r)
+                row["first_name"] = r.get("first_name")
+                row["last_name"] = r.get("last_name")
+                row["referrals"] = refs.get(int(r["id"]), 0)
+                row["referrer_id"] = r.get("referrer_id")
+                players.append(row)
+            return {
+                "players": players,
+                "total": matched,
+                "total_players": total,
+                "with_username": with_username,
+                "has_more": offset + len(players) < matched,
+                "offset": offset,
+                "limit": limit,
+                "sort": sort,
+            }
 
     def admin_import_players(self, players: list[dict]) -> dict:
         """Идемпотентный импорт игроков из бэкапа без потери прогресса."""

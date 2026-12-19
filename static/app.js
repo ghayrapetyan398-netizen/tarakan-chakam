@@ -431,15 +431,93 @@
       toast("📢 Задание добавлено!"); haptic("ok"); loadSponsorAdmin();
     } catch (e) { haptic("error"); toast(e.message, true); }
   });
-  async function loadPlayers() {
+  // ---------- админ: все игроки
+  const ADM_PAGE = 100;
+  let admSort = "newest";
+  let admLoaded = [];
+  let admHasMore = false;
+  const MONTHS_RU = ["янв", "фев", "мар", "апр", "мая", "июн", "июл", "авг", "сен", "окт", "ноя", "дек"];
+  function fmtWhen(ts) {
+    if (!ts) return "—";
+    const d = new Date(ts * 1000), n = new Date();
+    const pad = (x) => String(x).padStart(2, "0");
+    const hm = pad(d.getHours()) + ":" + pad(d.getMinutes());
+    const sameDay = d.toDateString() === n.toDateString();
+    const yest = new Date(n.getTime() - 86400000).toDateString() === d.toDateString();
+    if (sameDay) return "сегодня " + hm;
+    if (yest) return "вчера " + hm;
+    return d.getDate() + " " + MONTHS_RU[d.getMonth()] + (d.getFullYear() !== n.getFullYear() ? " " + d.getFullYear() : "") + ", " + hm;
+  }
+  function ago(ts) {
+    if (!ts) return "—";
+    const sec = Math.max(0, Date.now() / 1000 - ts);
+    if (sec < 300) return "🟢 сейчас";
+    if (sec < 3600) return Math.floor(sec / 60) + " мин назад";
+    if (sec < 86400) return Math.floor(sec / 3600) + " ч назад";
+    return fmtWhen(ts);
+  }
+  function playerRow(p, i) {
+    const uname = (p.username || "").replace(/^@/, "");
+    const userHtml = uname
+      ? '<a class="adm-username" href="https://t.me/' + encodeURIComponent(uname) + '" target="_blank" rel="noopener" data-tg-user="' + esc(uname) + '">@' + esc(uname) + "</a>"
+      : '<span class="adm-nouser">без @username</span>';
+    return '<div class="item adm-player" data-pick="' + p.id + '"><div class="adm-num">' + (i + 1) + '</div><div class="body">' +
+      '<div class="title adm-user-line">' + userHtml + ' <span class="adm-name">' + esc(p.first_name || p.name || "Игрок") + "</span></div>" +
+      '<div class="sub">ID: ' + p.id + " · Ур. " + p.level + " · тапов " + short(p.taps) + (p.referrals ? " · 👥 " + p.referrals : "") + "</div>" +
+      '<div class="sub">📅 Зашёл: ' + esc(fmtWhen(p.created_at)) + " · ⏱ " + esc(ago(p.last_seen)) + "</div>" +
+      '</div><div class="score">🪙 ' + short(p.balance) + "</div></div>";
+  }
+  function renderPlayers() {
+    $("adm-players").innerHTML = admLoaded.map(playerRow).join("") || '<p class="muted center">Никого не найдено</p>';
+    $("adm-players").querySelectorAll("[data-pick]").forEach((el) => el.addEventListener("click", (e) => {
+      const link = e.target.closest("[data-tg-user]");
+      if (link) {
+        e.preventDefault(); e.stopPropagation();
+        const url = "https://t.me/" + link.dataset.tgUser;
+        if (tg && tg.openTelegramLink && inTelegram) tg.openTelegramLink(url); else window.open(url, "_blank", "noopener");
+        return;
+      }
+      $("adm-id").value = el.dataset.pick; haptic("light"); toast("🎯 Выбран игрок " + el.dataset.pick);
+      const card = $("adm-id").closest(".card"); if (card) card.scrollIntoView({ behavior: "smooth", block: "start" });
+    }));
+    $("adm-more").classList.toggle("hidden", !admHasMore);
+  }
+  async function loadPlayers(append) {
+    const offset = append ? admLoaded.length : 0;
     try {
-      const d = await api("/api/admin/players?limit=50&q=" + encodeURIComponent($("adm-q").value.trim()));
-      $("adm-players").innerHTML = d.players.map((p) => '<div class="item" data-pick="' + p.id + '"><div class="body"><div class="title">' + esc(p.name) +
-        (p.username ? ' <span class="muted">@' + esc(p.username) + "</span>" : "") + '</div><div class="sub">ID ' + p.id + " · Ур. " + p.level + " · тапов " + short(p.taps) +
-        '</div></div><div class="score">' + short(p.balance) + "</div></div>").join("") || '<p class="muted center">Никого не найдено</p>';
-      $("adm-players").querySelectorAll("[data-pick]").forEach((el) => el.addEventListener("click", () => { $("adm-id").value = el.dataset.pick; haptic("light"); toast("🎯 Выбран игрок " + el.dataset.pick); }));
+      const d = await api("/api/admin/players?sort=" + admSort + "&limit=" + ADM_PAGE + "&offset=" + offset + "&q=" + encodeURIComponent($("adm-q").value.trim()));
+      const list = d.players || [];
+      admLoaded = append ? admLoaded.concat(list) : list;
+      admHasMore = !!d.has_more;
+      const q = $("adm-q").value.trim();
+      const totalAll = d.total_players ?? d.total;
+      $("adm-players-title").textContent = "👥 Все игроки (" + fmt(totalAll) + ")";
+      const withU = d.with_username;
+      $("adm-players-meta").textContent = (q ? "Найдено: " + fmt(d.total) + " · " : "") + "Показано: " + fmt(admLoaded.length) + " из " + fmt(d.total) +
+        (withU != null ? " · с @username: " + fmt(withU) : "");
+      renderPlayers();
+      if (admHasMore) $("adm-more").textContent = "Показать ещё (" + fmt(d.total - admLoaded.length) + ")";
     } catch (e) { toast(e.message, true); }
   }
+  document.querySelectorAll("#adm-sort .sort-pill").forEach((b) => b.addEventListener("click", () => {
+    admSort = b.dataset.sort;
+    document.querySelectorAll("#adm-sort .sort-pill").forEach((x) => x.classList.toggle("active", x === b));
+    haptic("light"); loadPlayers(false);
+  }));
+  $("adm-more").addEventListener("click", () => loadPlayers(true));
+  $("adm-copy-users").addEventListener("click", async () => {
+    const names = admLoaded.filter((p) => p.username).map((p) => "@" + String(p.username).replace(/^@/, ""));
+    if (!names.length) { toast("Среди загруженных нет @username", true); return; }
+    const text = names.join("\n");
+    let ok = false;
+    try { await navigator.clipboard.writeText(text); ok = true; } catch (e) {
+      try {
+        const ta = document.createElement("textarea"); ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0";
+        document.body.appendChild(ta); ta.select(); ok = document.execCommand("copy"); ta.remove();
+      } catch (e2) { ok = false; }
+    }
+    if (ok) { toast("📋 Скопировано @юзернеймов: " + names.length); haptic("ok"); } else toast("Не удалось скопировать", true);
+  });
   async function admCall(path, body, msg) {
     if (!body.player) { toast("Укажи ID или @username игрока", true); return; }
     try { const r = await api(path, body); admShow(r, msg); toast(msg); haptic("ok"); loadPlayers(); if (S && r.id === S.id) api("/api/state").then(applyState).catch(() => {}); }
